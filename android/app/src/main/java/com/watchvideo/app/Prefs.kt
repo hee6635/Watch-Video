@@ -232,3 +232,67 @@ object Net {
 
     val deviceName: String get() = Build.MODEL
 }
+
+/** 중계 서버 관련 설정 */
+object RelayPrefs {
+    private fun sp(c: Context) = c.getSharedPreferences("watchvideo", Context.MODE_PRIVATE)
+
+    /** 이 폰이 등록한 중계 서버 (밖에서 접속할 때 사용) */
+    fun config(c: Context): com.watchvideo.app.relay.RelayConfig? =
+        com.watchvideo.app.relay.RelayConfig.fromJson(sp(c).getString("relay", null))
+
+    fun setConfig(c: Context, cfg: com.watchvideo.app.relay.RelayConfig?) {
+        sp(c).edit().apply { if (cfg == null) remove("relay") else putString("relay", cfg.toJson().toString()) }.apply()
+    }
+
+    /** 이 폰을 중계 서버에 화면 기기로 올릴 때 쓰는 고정 id */
+    fun selfId(c: Context): String {
+        sp(c).getString("self_id", null)?.let { return it }
+        val id = UUID.randomUUID().toString().replace("-", "").take(16)
+        sp(c).edit().putString("self_id", id).apply()
+        return id
+    }
+
+    /** 이 폰이 중계 서버 역할을 하는지 (재부팅 후 자동 시작용) */
+    fun serverEnabled(c: Context) = sp(c).getBoolean("relay_server", false)
+    fun setServerEnabled(c: Context, on: Boolean) = sp(c).edit().putBoolean("relay_server", on).apply()
+}
+
+/** 중계 서버(이 폰)에 등록된 기기 목록 */
+class AndroidRelayStore(private val c: Context) : com.watchvideo.app.relay.RelayStore {
+    private fun sp() = c.getSharedPreferences("watchvideo_relay", Context.MODE_PRIVATE)
+    private fun hash(t: String) = MessageDigest.getInstance("SHA-256").digest(t.toByteArray()).joinToString("") { "%02x".format(it) }
+    private fun arr() = runCatching { JSONArray(sp().getString("devices", "[]")) }.getOrElse { JSONArray() }
+
+    @Synchronized
+    override fun verify(token: String?): Boolean {
+        if (token.isNullOrEmpty()) return false
+        val h = hash(token).toByteArray()
+        val a = arr()
+        return (0 until a.length()).any { MessageDigest.isEqual(a.getJSONObject(it).getString("hash").toByteArray(), h) }
+    }
+
+    @Synchronized
+    override fun add(name: String): String {
+        val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val token = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val a = arr()
+        a.put(JSONObject().put("id", UUID.randomUUID().toString().take(12)).put("name", name).put("hash", hash(token)))
+        sp().edit().putString("devices", a.toString()).apply()
+        return token
+    }
+
+    @Synchronized
+    fun devices(): List<Pair<String, String>> {
+        val a = arr()
+        return (0 until a.length()).map { a.getJSONObject(it).let { d -> d.getString("id") to d.getString("name") } }
+    }
+
+    @Synchronized
+    fun remove(id: String) {
+        val a = arr()
+        val out = JSONArray()
+        for (i in 0 until a.length()) if (a.getJSONObject(i).getString("id") != id) out.put(a.getJSONObject(i))
+        sp().edit().putString("devices", out.toString()).apply()
+    }
+}

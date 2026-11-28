@@ -76,6 +76,7 @@ class Hub:
         self.sessions = set()
         self.phones = {}          # device_id -> PhoneLink (폰 → PC 화면 공유)
         self.phone_viewers = set()
+        self.relay = None          # RelayLink (집 밖 연결용 중계 서버)
         self.loop: asyncio.AbstractEventLoop | None = None
         self.listeners = []
 
@@ -297,12 +298,18 @@ async def ws_handler(request):
     hub: Hub = request.app["hub"]
     ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
     await ws.prepare(request)
+    await handle_viewer(hub, ws)
+    return ws
+
+
+async def handle_viewer(hub, ws):
+    """보는 기기 하나와의 연결 (같은 와이파이 직접 연결, 중계 서버 연결 모두 이 함수)"""
     try:
         msg = await asyncio.wait_for(ws.receive(), 15)
         data = json.loads(msg.data) if msg.type == WSMsgType.TEXT else {}
     except (asyncio.TimeoutError, ValueError):
         await ws.close()
-        return ws
+        return
 
     device = None
     if data.get("type") == "pair":
@@ -311,7 +318,7 @@ async def ws_handler(request):
             await asyncio.sleep(1)  # 무차별 대입 지연
             await ws.send_json({"type": "auth_fail", "reason": "bad_code", "message": token_or_err})
             await ws.close()
-            return ws
+            return
         await ws.send_json({"type": "paired", "token": token_or_err, "device_id": device["id"]})
         log.info("새 기기 페어링: %s", device["name"])
     elif data.get("type") == "hello":
@@ -321,13 +328,12 @@ async def ws_handler(request):
             await ws.send_json({"type": "auth_fail", "reason": "unknown_device",
                                 "message": "이 폰은 PC에 등록되어 있지 않아요. 다시 페어링해주세요."})
             await ws.close()
-            return ws
+            return
     else:
         await ws.close()
-        return ws
+        return
 
     await Session(hub, ws, device).run()
-    return ws
 
 
 def _check_admin(request):
@@ -349,6 +355,7 @@ def _admin_state(hub: Hub):
         "connected": [{"id": s.device["id"], "name": s.device["name"]} for s in hub.sessions],
         "phones": [{"id": k, "name": v.device["name"], "model": v.model} for k, v in hub.phones.items()],
         "phone_url": hub.phone_url(),
+        "relay": hub.relay.state() if hub.relay else None,
         "urls": [f"http://{a}:{hub.port}" for a in local_addresses()],
         "now": int(time.time()),
     }
@@ -371,6 +378,12 @@ async def admin_action(request):
         hub.auth.start_pairing()
     elif action == "stop_pair":
         hub.auth.stop_pairing()
+    elif action == "relay_pair":
+        err = await hub.relay.pair(str(body.get("address", "")), str(body.get("code", "")))
+        if err:
+            return web.json_response({**_admin_state(hub), "error": err})
+    elif action == "relay_remove":
+        await hub.relay.remove()
     elif action == "revoke":
         if hub.auth.revoke(str(body.get("id"))):
             hub.disconnect_device(str(body.get("id")))
@@ -424,9 +437,13 @@ async def serve(hub: Hub, host="0.0.0.0", stop_event: asyncio.Event | None = Non
         on_started()
     log.info("서버 시작: 포트 %s  /  폰에서 접속: %s", hub.port,
              ", ".join(f"http://{a}:{hub.port}" for a in local_addresses()) or "(IP 확인 불가)")
+    from .relay_link import RelayLink
+    hub.relay = RelayLink(hub)
+    relay_task = asyncio.ensure_future(hub.relay.run())
     log.info("관리 페이지 (이 PC에서만): %s", hub.admin_url())
     log.info("내 폰 화면 보기 (이 PC에서만): %s", hub.phone_url())
     try:
         await (stop_event or asyncio.Event()).wait()
     finally:
+        relay_task.cancel()
         await runner.cleanup()

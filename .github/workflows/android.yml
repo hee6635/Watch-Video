@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - "android/**"
+      - "host/remote_host/web/**"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 

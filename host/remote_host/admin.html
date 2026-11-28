@@ -19,6 +19,10 @@
   button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
   button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
   button.danger { color:var(--danger); }
+  input { font:inherit; padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); }
+  .form { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+  .form input { flex:1 1 180px; min-width:0; }
+  .err { color:var(--danger); margin:8px 0 0; }
   ul { list-style:none; padding:0; margin:0; }
   li { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-top:1px solid var(--line); }
   li:first-child { border-top:0; }
@@ -35,6 +39,11 @@
     <h2>폰에서 접속할 주소</h2>
     <div id="urls" class="muted">불러오는 중…</div>
     <p class="muted" style="margin:10px 0 0">폰 크롬에서 위 주소를 열고 페어링 코드를 입력하세요. 집 밖에서 쓰려면 PC와 폰에 Tailscale을 설치하고 Tailscale IP(100.x.x.x)로 접속하세요.</p>
+  </section>
+
+  <section>
+    <h2>집 밖에서 접속 (중계 서버)</h2>
+    <div id="relay"></div>
   </section>
 
   <section>
@@ -85,6 +94,7 @@ function render() {
   document.getElementById('phones').innerHTML = state.phones.length
     ? state.phones.map(p => `<div style="margin-bottom:8px"><span class="dot"></span><b>${esc(p.name)}</b> ${p.model ? '(' + esc(p.model) + ')' : ''}</div>`).join('') + `<button class="primary" onclick="window.open('${esc(state.phone_url)}')">폰 화면 열기</button>`
     : '폰 앱에서 <b>폰 화면 공유</b>를 켜면 여기에 나타나요.';
+  renderRelay();
   const online = new Set(state.connected.map(c => c.id));
   document.getElementById('devices').innerHTML = state.devices.length ? state.devices.map(d => `
     <li><div><div>${online.has(d.id) ? '<span class="dot"></span>' : ''}<b>${esc(d.name)}</b></div>
@@ -92,6 +102,35 @@ function render() {
     <button class="danger" onclick="revoke('${esc(d.id)}','${esc(d.name)}')">해제</button></li>`).join('')
     : '<li class="muted">아직 등록된 기기가 없어요.</li>';
 }
+
+let relayError = '', relayBusy = false;
+function renderRelay() {
+  const el = document.getElementById('relay');
+  const r = state.relay;
+  if (relayBusy) return;
+  if (r && r.configured) {
+    const st = r.connected ? '<span class="dot"></span>연결됨 — 밖에서도 이 PC에 접속할 수 있어요'
+                           : '연결 안 됨' + (r.error ? ' — ' + esc(r.error) : ' (다시 연결 중…)');
+    el.innerHTML = `<div>${st}</div><div class="muted" style="margin-top:6px">서버 <code>${esc(r.url)}</code> · 인증서 지문 <code>${esc(r.fp)}</code></div>
+      <div class="form"><button class="danger" onclick="relayRemove()">중계 서버 등록 해제</button></div>`;
+  } else if (!document.getElementById('relay-addr')) {
+    el.innerHTML = `<p class="muted" style="margin-top:0">집에 둔 중계 서버 폰(S21)의 앱에서 <b>기기 등록 코드</b>를 만든 뒤 입력하세요.</p>
+      <div class="form"><input id="relay-addr" placeholder="중계 서버 주소 (예: myhome.iptime.org)">
+      <input id="relay-code" placeholder="등록 코드 6자리" inputmode="numeric" maxlength="6" style="flex:0 1 150px">
+      <button class="primary" onclick="relayPair()">등록</button></div><p class="err" id="relay-err"></p>`;
+  }
+  const e = document.getElementById('relay-err'); if (e) e.textContent = relayError;
+}
+async function relayPair() {
+  const address = document.getElementById('relay-addr').value.trim(), code = document.getElementById('relay-code').value.trim();
+  if (!address || code.length !== 6) { relayError = '주소와 6자리 코드를 입력하세요.'; renderRelay(); return; }
+  relayBusy = true; document.getElementById('relay-err').textContent = '등록 중…';
+  const res = await api('/admin/api/action', { action: 'relay_pair', address, code });
+  relayBusy = false; relayError = res.error || ''; state = res;
+  if (!res.error) document.getElementById('relay').innerHTML = '';
+  render();
+}
+function relayRemove() { if (confirm('중계 서버 등록을 해제할까요? 집 밖에서 이 PC에 접속할 수 없게 돼요.')) act({ action: 'relay_remove' }).then(() => { document.getElementById('relay').innerHTML = ''; render(); }); }
 
 async function act(body) { state = await api('/admin/api/action', body); render(); }
 function revoke(id, name) { if (confirm(`'${name}' 기기를 해제할까요? 다시 쓰려면 페어링해야 해요.`)) act({action:'revoke', id}); }

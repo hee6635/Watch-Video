@@ -2,7 +2,8 @@
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
-const TOKEN_KEY = 'wv_token';
+// 중계 서버로 열 때는 경로(/r/pc/<id>/)가 기기마다 달라서 기기별로 따로 저장
+const TOKEN_KEY = 'wv_token' + (location.pathname.length > 1 ? location.pathname : '');
 const SETTINGS_KEY = 'wv_settings';
 
 function lsGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
@@ -49,8 +50,9 @@ function connect(firstMessage) {
   if (ws) { try { ws.close(); } catch {} }
   wantConnected = true;
   gotFirstFrame = false;
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const sock = new WebSocket(`${proto}://${location.host}/ws`);
+  const wsUrl = new URL('ws', location.href);
+  wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const sock = new WebSocket(wsUrl.href);
   sock.binaryType = 'blob';
   ws = sock;
   if (!firstMessage) showMain();

@@ -85,7 +85,7 @@
 'use strict';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
-const KEY = 'wv_phone_token';
+const KEY = 'wv_phone_token' + (location.pathname.length > 1 ? location.pathname : '');
 const ls = { get(k) { try { return localStorage.getItem(k); } catch { return null; } },
              set(k, v) { try { localStorage.setItem(k, v); } catch {} },
              del(k) { try { localStorage.removeItem(k); } catch {} } };
@@ -106,7 +106,9 @@ function connect(firstMsg) {
   clearTimeout(timer);
   if (ws) { const o = ws; ws = null; try { o.close(); } catch {} }
   want = true; first = false;
-  const sock = new WebSocket(`ws://${location.host}/ws`);
+  const wsUrl = new URL('ws', location.href);
+  wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const sock = new WebSocket(wsUrl.href);
   sock.binaryType = 'blob';
   ws = sock;
   showMain(); status('연결 중…');
@@ -119,6 +121,7 @@ function connect(firstMsg) {
     else if (m.type === 'welcome') { delay = 1000; status(`${m.host} 화면 받는 중…`); wake(); }
     else if (m.type === 'auth_fail') { want = false; if (m.reason === 'unknown_device') ls.del(KEY); showPair(m.message); }
     else if (m.type === 'status') $('#warn').hidden = m.accessibility !== false;
+    else if (m.type === 'error') status(m.message);
   };
   sock.onclose = () => {
     if (sock !== ws) return;

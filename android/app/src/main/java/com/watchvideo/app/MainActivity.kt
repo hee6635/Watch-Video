@@ -23,6 +23,11 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.watchvideo.app.relay.PROXY_PORT
+import com.watchvideo.app.relay.RELAY_PORT
+import com.watchvideo.app.relay.RelayClient
+import com.watchvideo.app.relay.RelayHost
+import com.watchvideo.app.relay.Tls
 
 class MainActivity : Activity() {
 
@@ -41,14 +46,18 @@ class MainActivity : Activity() {
         private const val DANGER = 0xFFFF6B6B.toInt()
     }
 
-    private enum class Page { HOME, ADD_PC, ADD_PHONE }
+    private enum class Page { HOME, ADD_PC, ADD_PHONE, ADD_RELAY }
+
+    private var relayHosts: List<RelayHost>? = null
+    private var relayHostsError: String? = null
 
     private lateinit var root: LinearLayout
     private var page = Page.HOME
     private val ticker = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() {
-            if (page == Page.HOME && HostAuth.status().first != null) render()
+            if (page == Page.HOME && (HostAuth.status().first != null ||
+                    RelayService.instance?.core?.pairingStatus()?.first != null)) render()
             ticker.postDelayed(this, 1000)
         }
     }
@@ -71,12 +80,15 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         ShareService.statusListener = { if (page == Page.HOME) render() }
+        RelayService.statusListener = { if (page == Page.HOME) render() }
         ticker.post(tick)
         render()
+        loadRelayHosts()
     }
 
     override fun onPause() {
         ShareService.statusListener = null
+        RelayService.statusListener = null
         ticker.removeCallbacks(tick)
         super.onPause()
     }
@@ -94,6 +106,7 @@ class MainActivity : Activity() {
             Page.HOME -> renderHome()
             Page.ADD_PC -> renderAdd(pc = true)
             Page.ADD_PHONE -> renderAdd(pc = false)
+            Page.ADD_RELAY -> renderAddRelay()
         }
     }
 
@@ -137,6 +150,43 @@ class MainActivity : Activity() {
         c1.addView(addRow)
         root.addView(c1)
 
+        // ---- 1-2. 집 밖에서 연결 (중계 서버 경유)
+        val relayCfg = RelayPrefs.config(this)
+        val c3 = card()
+        c3.addView(heading("집 밖에서 연결"))
+        if (relayCfg == null) {
+            c3.addView(text("집에 둔 중계 서버 폰(S21 등)에 이 폰을 등록하면, 밖에서도 내 PC와 폰에 접속할 수 있어요.", MUTED))
+            c3.addView(button("중계 서버 등록", FIELD).apply { setOnClickListener { page = Page.ADD_RELAY; render() } })
+        } else {
+            c3.addView(text("중계 서버: ${relayCfg.url.removePrefix("wss://")}  ·  지문 ${Tls.shortFp(relayCfg.fp)}", MUTED))
+            val hosts = relayHosts?.filter { it.id != RelayPrefs.selfId(this) }
+            when {
+                relayHostsError != null -> c3.addView(text(relayHostsError!!, DANGER))
+                hosts == null -> c3.addView(text("기기 목록 불러오는 중…", MUTED))
+                hosts.isEmpty() -> c3.addView(text("지금 중계 서버에 연결된 기기가 없어요. PC 프로그램이 켜져 있는지, 폰은 '화면 공유'가 켜져 있는지 확인하세요.", MUTED))
+                else -> hosts.forEach { h ->
+                    c3.addView(deviceRow(if (h.kind == "pc") "🖥" else "📱", h.name, "중계 서버 경유",
+                        onOpen = { openRelay(h) }, onDelete = null))
+                }
+            }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = lp(12) }
+            row.addView(button("새로고침", FIELD).apply {
+                layoutParams = weightLp(); setOnClickListener { relayHosts = null; relayHostsError = null; render(); loadRelayHosts() }
+            })
+            row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+            row.addView(button("등록 해제", FIELD).apply {
+                layoutParams = weightLp(); setTextColor(DANGER)
+                setOnClickListener {
+                    confirm("중계 서버 등록을 해제할까요?") {
+                        RelayPrefs.setConfig(this, null); relayHosts = null
+                        ShareService.instance?.restartRelayLink(); render()
+                    }
+                }
+            })
+            c3.addView(row)
+        }
+        root.addView(c3)
+
         // ---- 2. 이 폰을 다른 기기에서 보기
         val c2 = card()
         c2.addView(heading("이 폰을 다른 기기에서 보기"))
@@ -152,6 +202,11 @@ class MainActivity : Activity() {
         if (pcHost != null && running) {
             c2.addView(statusRow("PC 연결", if (ShareService.pcConnected) "연결됨" else "연결 중…",
                 if (ShareService.pcConnected) OK else WARN))
+        }
+        if (running && relayCfg != null) {
+            c2.addView(statusRow("집 밖에서 보기", if (ShareService.relayConnected) "가능 (중계 서버 연결됨)" else "중계 서버 연결 중…",
+                if (ShareService.relayConnected) OK else WARN))
+            ShareService.relayError?.let { c2.addView(text(it, DANGER)) }
         }
         ShareService.serverError?.let { c2.addView(text(it, DANGER)) }
         ShareService.lastError?.let { c2.addView(text(it, DANGER)) }
@@ -204,6 +259,149 @@ class MainActivity : Activity() {
                 "한 번 연결하면 다음부터는 코드 없이 바로 열려요. 공유는 재부팅하거나 끌 때까지 켜져 있어요.\n" +
                 "※ 안드로이드 정책상 '화면 공유 시작'은 재부팅 후 한 번씩 직접 눌러야 해요.", MUTED))
         root.addView(c2)
+
+        renderRelayServer()
+    }
+
+    // ------------------------------------------------------------ 이 폰을 중계 서버로 (S21)
+
+    private fun renderRelayServer() {
+        val c = card()
+        c.addView(heading("이 폰을 중계 서버로 쓰기"))
+        val rs = RelayService.instance
+        if (rs == null) {
+            c.addView(text("집에 남는 폰이 있다면 집 와이파이에 연결해 두고 이걸 켜두세요. 밖에 있는 내 폰이 이 폰을 거쳐 집의 PC나 다른 폰에 접속할 수 있어요.\n" +
+                "공유기에서 포트포워딩(TCP $RELAY_PORT)을 한 번 설정해야 해요.", MUTED))
+            c.addView(button("중계 서버 시작", FIELD).apply {
+                setOnClickListener { RelayService.start(this@MainActivity); ticker.postDelayed({ render() }, 800) }
+            })
+            root.addView(c)
+            return
+        }
+        val core = rs.core
+        c.addView(statusRow("상태", when {
+            RelayService.error != null -> "오류"
+            core == null -> "시작하는 중…"
+            else -> "실행 중"
+        }, if (core != null) OK else WARN))
+        RelayService.error?.let { c.addView(text(it, DANGER)) }
+        if (core != null) {
+            val hosts = core.hostList()
+            c.addView(statusRow("대기 중인 기기", if (hosts.isEmpty()) "없음" else hosts.joinToString(", ") { it.name }, if (hosts.isEmpty()) MUTED else OK))
+            c.addView(label("이 폰 내부 주소 (공유기 포트포워딩 대상)"))
+            c.addView(TextView(this).apply {
+                text = NetUtil.localAddresses().firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") }?.let { "$it : $RELAY_PORT" }
+                    ?: "와이파이에 연결해주세요"
+                setTextColor(FG); textSize = 18f; typeface = Typeface.MONOSPACE; setTextIsSelectable(true); layoutParams = lp(4)
+            })
+            c.addView(label("인증서 지문 (기기 등록할 때 표시되는 지문과 같은지 확인)"))
+            c.addView(TextView(this).apply {
+                text = Tls.shortFp(rs.fingerprint); setTextColor(FG); textSize = 16f; typeface = Typeface.MONOSPACE; layoutParams = lp(4)
+            })
+            val (code, left) = core.pairingStatus()
+            if (code != null) {
+                c.addView(label("기기 등록 코드 · ${left / 60}:${"%02d".format(left % 60)} 남음"))
+                c.addView(TextView(this).apply {
+                    text = code.chunked(3).joinToString(" ")
+                    setTextColor(FG); textSize = 40f; typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    letterSpacing = 0.15f; layoutParams = lp(2)
+                })
+                c.addView(button("코드 취소", FIELD).apply { setOnClickListener { core.stopPairing(); render() } })
+            } else {
+                c.addView(button("기기 등록 코드 만들기", ACCENT).apply { setOnClickListener { core.startPairing(); render() } })
+            }
+        }
+        val devices = rs.store.devices()
+        if (devices.isNotEmpty()) {
+            c.addView(label("등록된 기기"))
+            for ((id, name) in devices) {
+                c.addView(deviceRow("🔑", name, null, onOpen = null, onDelete = {
+                    confirm("'$name' 등록을 해제할까요? 다음 연결부터 막혀요.") { rs.store.remove(id); render() }
+                }))
+            }
+        }
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            c.addView(button("절전 예외로 설정 (꺼지지 않게)", ACCENT).apply {
+                setOnClickListener {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:$packageName")))
+                    }
+                }
+            })
+        }
+        c.addView(text(
+            "1) 공유기 설정에서 이 폰 주소를 고정하고, 외부 포트 $RELAY_PORT → 위 내부 주소 $RELAY_PORT (TCP) 로 포트포워딩\n" +
+                "2) 공유기 DDNS(예: 내이름.iptime.org) 설정\n" +
+                "3) 다른 기기(PC 관리 페이지, 폰 앱 '집 밖에서 연결')에서 DDNS 주소와 등록 코드 입력\n" +
+                "재부팅해도 자동으로 다시 켜져요.", MUTED))
+        c.addView(button("중계 서버 중지", FIELD).apply {
+            setTextColor(DANGER)
+            setOnClickListener { confirm("중계 서버를 끌까요? 밖에서 접속할 수 없게 돼요.") { RelayService.stop(this@MainActivity); ticker.postDelayed({ render() }, 500) } }
+        })
+        root.addView(c)
+    }
+
+    // ------------------------------------------------------------ 중계 서버 등록 (이 폰을 클라이언트로)
+
+    private fun renderAddRelay(error: String? = null, address: String = "") {
+        root.addView(button("← 뒤로", BG).apply {
+            setTextColor(MUTED); gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setOnClickListener { page = Page.HOME; render() }
+        })
+        root.addView(title("중계 서버 등록"))
+        root.addView(text("집에 둔 중계 서버 폰의 앱 → '이 폰을 중계 서버로 쓰기' → '기기 등록 코드 만들기'를 누르면 코드가 나와요.\n" +
+            "주소는 공유기 DDNS 주소(예: 내이름.iptime.org)를 입력하세요. 집 안에서는 중계 서버 폰의 내부 주소도 돼요.", MUTED))
+        val card = card()
+        val addrIn = input("중계 서버 주소", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply { setText(address) }
+        val codeIn = input("등록 코드 6자리", InputType.TYPE_CLASS_NUMBER)
+        val err = text(error ?: "", DANGER)
+        val btn = button("등록", ACCENT)
+        card.addView(label("주소")); card.addView(addrIn)
+        card.addView(label("등록 코드")); card.addView(codeIn)
+        card.addView(btn); card.addView(err)
+        root.addView(card)
+        btn.setOnClickListener {
+            val a = addrIn.text.toString()
+            val code = codeIn.text.toString().filter { it.isDigit() }
+            if (a.isBlank() || code.length != 6) {
+                err.text = "주소와 6자리 코드를 입력하세요."; err.visibility = View.VISIBLE; return@setOnClickListener
+            }
+            btn.isEnabled = false; btn.text = "등록 중…"
+            RelayClient.pair(a, code, Build.MODEL) { cfg, e ->
+                runOnUiThread {
+                    if (cfg != null) {
+                        RelayPrefs.setConfig(this, cfg)
+                        ShareService.instance?.restartRelayLink()
+                        AlertDialog.Builder(this)
+                            .setMessage("등록됐어요.\n중계 서버 인증서 지문: ${Tls.shortFp(cfg.fp)}\n(중계 서버 폰 화면에 보이는 지문과 같은지 확인하세요)")
+                            .setPositiveButton("확인", null).show()
+                        page = Page.HOME; relayHosts = null; render(); loadRelayHosts()
+                    } else {
+                        root.removeAllViews(); renderAddRelay(e, a)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadRelayHosts() {
+        val cfg = RelayPrefs.config(this) ?: return
+        RelayClient.list(cfg) { hosts, err ->
+            runOnUiThread {
+                relayHosts = hosts ?: emptyList()
+                relayHostsError = err
+                if (page == Page.HOME) render()
+            }
+        }
+    }
+
+    private fun openRelay(h: RelayHost) {
+        if (!ProxyHolder.ensure(this)) {
+            AlertDialog.Builder(this).setMessage("내부 연결을 열지 못했어요. 앱을 다시 실행해주세요.").setPositiveButton("확인", null).show()
+            return
+        }
+        openRemote("http://127.0.0.1:$PROXY_PORT/r/${h.kind}/${h.id}/")
     }
 
     // ------------------------------------------------------------ 기기 추가
@@ -384,7 +582,7 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun deviceRow(icon: String, name: String, sub: String?, onOpen: (() -> Unit)?, onDelete: () -> Unit) =
+    private fun deviceRow(icon: String, name: String, sub: String?, onOpen: (() -> Unit)?, onDelete: (() -> Unit)?) =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -405,7 +603,7 @@ class MainActivity : Activity() {
                     setOnClickListener { onOpen() }
                 })
             }
-            addView(Button(this@MainActivity).apply {
+            if (onDelete != null) addView(Button(this@MainActivity).apply {
                 text = "✕"; setTextColor(MUTED); textSize = 15f
                 background = rounded(FIELD, 10); minHeight = dp(40); minWidth = dp(44)
                 setOnClickListener { onDelete() }

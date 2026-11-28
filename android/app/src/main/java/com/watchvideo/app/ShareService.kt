@@ -24,6 +24,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import com.watchvideo.app.relay.DataChannel
+import com.watchvideo.app.relay.HostLink
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -64,6 +66,8 @@ class ShareService : Service() {
         @Volatile var watchers = 0; private set
         @Volatile var serverError: String? = null; private set
         @Volatile var lastError: String? = null; private set
+        @Volatile var relayConnected = false; private set
+        @Volatile var relayError: String? = null; private set
 
         var statusListener: (() -> Unit)? = null
 
@@ -91,13 +95,25 @@ class ShareService : Service() {
         override fun sendBytes(b: ByteArray) { ws.send(b.toByteString()) }
     }
 
-    /** 이 폰 서버에 직접 접속한 기기 (다른 폰, 브라우저) */
-    inner class LocalSink(private val conn: LocalServer.Conn) : Sink() {
+    /** 이 폰에 접속해서 보는 기기 (페어링/토큰으로 인증 필요) */
+    abstract class AuthSink : Sink() {
         @Volatile var authed = false
         override fun watching() = authed
+        abstract fun close()
+    }
+
+    /** 같은 와이파이에서 이 폰 서버에 직접 접속한 기기 */
+    inner class LocalSink(private val conn: LocalServer.Conn) : AuthSink() {
         override fun sendText(s: String) { runCatching { conn.safeSend(s) }.onFailure { close() } }
         override fun sendBytes(b: ByteArray) { runCatching { conn.safeSend(b) }.onFailure { close() } }
-        fun close() = conn.safeClose()
+        override fun close() = conn.safeClose()
+    }
+
+    /** 중계 서버를 거쳐 접속한 기기 */
+    inner class RelaySink(private val ch: DataChannel) : AuthSink() {
+        override fun sendText(s: String) { if (!ch.sendText(s)) close() }
+        override fun sendBytes(b: ByteArray) { if (!ch.sendBytes(b)) close() }
+        override fun close() = ch.close()
     }
 
     private lateinit var thread: HandlerThread
@@ -169,6 +185,7 @@ class ShareService : Service() {
             running = true
             lastError = null
             startServer()
+            startRelayLink()
             handler.post {
                 setupDisplay()
                 connectPc()
@@ -190,6 +207,9 @@ class ShareService : Service() {
         pcConnected = false
         watchers = 0
         runCatching { server?.stop() }
+        relayLink?.stop()
+        relayLink = null
+        relayConnected = false
         server = null
         handler.post {
             pc?.ws?.close(1000, "stop"); pc = null
@@ -202,6 +222,35 @@ class ShareService : Service() {
         }
         notifyStatus()
         super.onDestroy()
+    }
+
+    private var relayLink: HostLink? = null
+
+    /** 중계 서버가 등록되어 있으면 이 폰도 거기에 올려서 밖에서 볼 수 있게 함 */
+    private fun startRelayLink() {
+        val cfg = RelayPrefs.config(this) ?: return
+        relayLink = HostLink(cfg, RelayPrefs.selfId(this), Build.MODEL, "phone",
+            onSession = { ch ->
+                val sink = RelaySink(ch)
+                ch.onText = { onLocalMessage(sink, it) }
+                ch.onClose = { removeSink(sink) }
+                addLocal(sink)
+            },
+            onState = { connected, err ->
+                relayConnected = connected
+                if (connected) relayError = null else if (err != null) relayError = err
+                notifyStatus()
+            }).also { it.start() }
+    }
+
+    /** 중계 서버 등록/해제 후 다시 연결 */
+    fun restartRelayLink() {
+        relayLink?.stop()
+        relayLink = null
+        relayConnected = false
+        relayError = null
+        startRelayLink()
+        notifyStatus()
     }
 
     private fun startServer() {
@@ -346,7 +395,7 @@ class ShareService : Service() {
 
     // ---------------------------------------------------------------- 직접 접속 (다른 폰/브라우저)
 
-    fun addLocal(s: LocalSink) { handler.post { sinks.add(s) } }
+    fun addLocal(s: AuthSink) { handler.post { sinks.add(s) } }
 
     fun removeSink(s: Sink) {
         handler.post {
@@ -354,7 +403,7 @@ class ShareService : Service() {
         }
     }
 
-    fun onLocalMessage(s: LocalSink, text: String) {
+    fun onLocalMessage(s: AuthSink, text: String) {
         val m = runCatching { JSONObject(text) }.getOrNull() ?: return
         handler.post {
             if (!sinks.contains(s)) return@post
@@ -402,7 +451,7 @@ class ShareService : Service() {
     fun dropUntrusted() {
         handler.post {
             // 토큰을 기억하지 않으므로, 해제 시 모든 직접 연결을 끊고 다시 인증하게 함
-            sinks.filterIsInstance<LocalSink>().forEach { it.close() }
+            sinks.filterIsInstance<AuthSink>().forEach { it.close() }
         }
     }
 
