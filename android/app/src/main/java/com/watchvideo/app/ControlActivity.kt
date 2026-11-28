@@ -8,17 +8,20 @@ import android.view.WindowManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 
-/** PC 조작 화면 (PC 호스트가 제공하는 웹 화면을 전체 화면으로 띄움) */
+/** 원격 화면 (PC 또는 다른 폰이 제공하는 웹 화면을 전체 화면으로 띄움) */
 class ControlActivity : Activity() {
+    companion object {
+        const val EXTRA_URL = "url"
+    }
+
     private lateinit var web: WebView
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val host = Prefs.host(this)
-        val token = Prefs.token(this)
-        if (host == null || token == null) { finish(); return }
+        val url = intent.getStringExtra(EXTRA_URL)
+        if (url == null) { finish(); return }
 
         web = WebView(this).apply {
             settings.javaScriptEnabled = true
@@ -27,7 +30,7 @@ class ControlActivity : Activity() {
             setBackgroundColor(0xFF0F1216.toInt())
         }
         setContentView(web)
-        web.loadUrl("http://$host/#token=$token")
+        web.loadUrl(url)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

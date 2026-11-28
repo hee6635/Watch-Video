@@ -1,14 +1,25 @@
 package com.watchvideo.app
 
 import android.content.Context
+import android.os.Build
+import android.util.Base64
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+const val DEFAULT_PORT = 8765
+
+/** 내가 PC 호스트와 페어링한 정보 (폰 → PC 조작, 폰 화면을 PC로 보내기) */
 object Prefs {
     private fun sp(c: Context) = c.getSharedPreferences("watchvideo", Context.MODE_PRIVATE)
 
@@ -21,16 +32,156 @@ object Prefs {
     }
 
     fun clear(c: Context) {
-        sp(c).edit().clear().apply()
+        sp(c).edit().remove("host").remove("token").apply()
     }
 
     /** "192.168.0.10" / "http://192.168.0.10:8765/" → "192.168.0.10:8765" */
     fun normalizeHost(input: String): String {
         var h = input.trim().removePrefix("http://").removePrefix("https://").trimEnd('/')
         h = h.substringBefore('/')
-        if (!h.contains(':')) h = "$h:8765"
+        if (!h.contains(':')) h = "$h:$DEFAULT_PORT"
         return h
     }
+}
+
+/** 내가 연결할 수 있는 다른 폰 목록 (이 폰 → 다른 폰 조작) */
+data class Target(val id: String, val name: String, val host: String, val token: String)
+
+object Targets {
+    private fun sp(c: Context) = c.getSharedPreferences("watchvideo", Context.MODE_PRIVATE)
+
+    fun list(c: Context): List<Target> {
+        val arr = runCatching { JSONArray(sp(c).getString("targets", "[]")) }.getOrElse { JSONArray() }
+        return (0 until arr.length()).map {
+            val o = arr.getJSONObject(it)
+            Target(o.getString("id"), o.getString("name"), o.getString("host"), o.getString("token"))
+        }
+    }
+
+    private fun write(c: Context, list: List<Target>) {
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(JSONObject().put("id", it.id).put("name", it.name).put("host", it.host).put("token", it.token))
+        }
+        sp(c).edit().putString("targets", arr.toString()).apply()
+    }
+
+    fun add(c: Context, name: String, host: String, token: String) {
+        // 같은 주소면 교체
+        val rest = list(c).filter { it.host != host }
+        write(c, rest + Target(UUID.randomUUID().toString().take(12), name, host, token))
+    }
+
+    fun remove(c: Context, id: String) = write(c, list(c).filter { it.id != id })
+}
+
+/** 이 폰을 다른 기기가 볼 때의 인증 (페어링 코드 + 신뢰 기기 목록) */
+object HostAuth {
+    private const val PAIR_MS = 5 * 60 * 1000L
+    private const val MAX_ATTEMPTS = 5
+    private val random = SecureRandom()
+    private var code: String? = null
+    private var expires = 0L
+    private var failed = 0
+
+    private fun sp(c: Context) = c.getSharedPreferences("watchvideo_host", Context.MODE_PRIVATE)
+
+    private fun hash(token: String): String =
+        MessageDigest.getInstance("SHA-256").digest(token.toByteArray()).joinToString("") { "%02x".format(it) }
+
+    @Synchronized
+    fun startPairing(): String {
+        code = "%06d".format(random.nextInt(1_000_000))
+        expires = System.currentTimeMillis() + PAIR_MS
+        failed = 0
+        return code!!
+    }
+
+    @Synchronized
+    fun stopPairing() { code = null }
+
+    /** (코드, 남은 초) */
+    @Synchronized
+    fun status(): Pair<String?, Int> {
+        val c = code ?: return null to 0
+        val left = expires - System.currentTimeMillis()
+        if (left <= 0) { code = null; return null to 0 }
+        return c to (left / 1000).toInt()
+    }
+
+    /** 성공: (토큰, null) / 실패: (null, 오류 메시지) */
+    @Synchronized
+    fun pair(c: Context, input: String, name: String): Pair<String?, String?> {
+        val cur = code
+        if (cur == null || System.currentTimeMillis() > expires) {
+            code = null
+            return null to "이 폰에서 '새 기기 연결 코드'를 먼저 만들어주세요."
+        }
+        if (!MessageDigest.isEqual(cur.toByteArray(), input.trim().toByteArray())) {
+            failed++
+            if (failed >= MAX_ATTEMPTS) {
+                code = null
+                return null to "코드를 너무 많이 틀려서 닫았어요. 새 코드를 만들어주세요."
+            }
+            return null to "코드가 틀렸어요. (${MAX_ATTEMPTS - failed}번 남음)"
+        }
+        code = null
+        val bytes = ByteArray(32).also { random.nextBytes(it) }
+        val token = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val arr = devicesJson(c)
+        arr.put(JSONObject()
+            .put("id", UUID.randomUUID().toString().take(12))
+            .put("name", name.ifBlank { "기기" }.take(40))
+            .put("hash", hash(token))
+            .put("created", System.currentTimeMillis()))
+        sp(c).edit().putString("devices", arr.toString()).apply()
+        return token to null
+    }
+
+    @Synchronized
+    fun verify(c: Context, token: String?): JSONObject? {
+        if (token.isNullOrEmpty()) return null
+        val h = hash(token).toByteArray()
+        val arr = devicesJson(c)
+        for (i in 0 until arr.length()) {
+            val d = arr.getJSONObject(i)
+            if (MessageDigest.isEqual(d.getString("hash").toByteArray(), h)) return d
+        }
+        return null
+    }
+
+    private fun devicesJson(c: Context) =
+        runCatching { JSONArray(sp(c).getString("devices", "[]")) }.getOrElse { JSONArray() }
+
+    @Synchronized
+    fun devices(c: Context): List<Pair<String, String>> {
+        val arr = devicesJson(c)
+        return (0 until arr.length()).map { arr.getJSONObject(it).let { d -> d.getString("id") to d.getString("name") } }
+    }
+
+    @Synchronized
+    fun remove(c: Context, id: String) {
+        val arr = devicesJson(c)
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val d = arr.getJSONObject(i)
+            if (d.getString("id") != id) out.put(d)
+        }
+        sp(c).edit().putString("devices", out.toString()).apply()
+    }
+}
+
+object NetUtil {
+    /** 이 폰의 IPv4 주소들 (와이파이, Tailscale 등) */
+    fun localAddresses(): List<String> = runCatching {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<Inet4Address>()
+            .map { it.hostAddress ?: "" }
+            .filter { it.isNotEmpty() }
+            .sortedBy { if (it.startsWith("192.168.")) 0 else if (it.startsWith("100.")) 1 else 2 }
+    }.getOrElse { emptyList() }
 }
 
 object Net {
@@ -40,15 +191,18 @@ object Net {
         .connectTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    /** PC 호스트와 페어링. 결과는 OkHttp 스레드에서 호출됩니다. */
-    fun pair(host: String, code: String, name: String, done: (token: String?, error: String?) -> Unit) {
+    /**
+     * PC 호스트 또는 다른 폰과 페어링. 결과는 OkHttp 스레드에서 호출됩니다.
+     * done(token, 상대 이름, 오류)
+     */
+    fun pair(host: String, code: String, name: String, done: (String?, String?, String?) -> Unit) {
         val req = Request.Builder().url("ws://$host/ws").build()
         client.newWebSocket(req, object : WebSocketListener() {
             var finished = false
-            fun finish(token: String?, error: String?) {
+            fun finish(token: String?, peer: String?, error: String?) {
                 if (finished) return
                 finished = true
-                done(token, error)
+                done(token, peer, error)
             }
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -59,20 +213,22 @@ object Net {
                 val m = runCatching { JSONObject(text) }.getOrNull() ?: return
                 when (m.optString("type")) {
                     "paired" -> {
-                        finish(m.getString("token"), null)
+                        finish(m.getString("token"), m.optString("host_name").ifEmpty { null }, null)
                         webSocket.close(1000, null)
                     }
-                    "auth_fail" -> finish(null, m.optString("message", "페어링 실패"))
+                    "auth_fail" -> finish(null, null, m.optString("message", "페어링 실패"))
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                finish(null, "PC에 연결할 수 없어요. 주소와 같은 와이파이인지 확인해주세요.\n(${t.message})")
+                finish(null, null, "연결할 수 없어요. 주소가 맞는지, 같은 와이파이인지 확인해주세요.\n(${t.message})")
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                finish(null, "연결이 끊겼어요.")
+                finish(null, null, "연결이 끊겼어요.")
             }
         })
     }
+
+    val deviceName: String get() = Build.MODEL
 }

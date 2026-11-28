@@ -5,7 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
@@ -32,15 +31,19 @@ import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * 폰 화면을 PC로 보내는 서비스.
+ * 이 폰 화면을 다른 기기로 보내는 서비스.
  *
- * - 한 번 "공유 시작"(안드로이드 화면 공유 허용)을 누르면 폰을 재부팅하거나 직접 끌 때까지 계속 대기합니다.
- * - PC와의 연결이 끊기면 자동으로 다시 연결합니다.
- * - PC에서 실제로 보고 있을 때만 화면을 인코딩해서 보냅니다 (배터리 절약).
+ * 보내는 곳(Sink)은 여러 개일 수 있어요:
+ *  - 다른 폰/브라우저: 이 폰 안의 서버(LocalServer, 포트 8765)에 직접 접속
+ *  - PC: PC 호스트와 페어링되어 있으면 PC로 접속해서 대기
+ *
+ * 한 번 "공유 시작"을 누르면 재부팅하거나 직접 끌 때까지 대기하고,
+ * 누군가 보고 있을 때만 화면을 인코딩해서 보냅니다 (배터리 절약).
  */
 class ShareService : Service() {
 
@@ -53,10 +56,13 @@ class ShareService : Service() {
         private const val MAX_DIM = 1280
         private const val FPS = 15
         private const val JPEG_QUALITY = 60
+        private val INPUT_TYPES = setOf("tap", "longpress", "swipe", "scroll", "global", "text", "key")
 
+        @Volatile var instance: ShareService? = null; private set
         @Volatile var running = false; private set
-        @Volatile var connected = false; private set
-        @Volatile var viewers = 0; private set
+        @Volatile var pcConnected = false; private set
+        @Volatile var watchers = 0; private set
+        @Volatile var serverError: String? = null; private set
         @Volatile var lastError: String? = null; private set
 
         var statusListener: (() -> Unit)? = null
@@ -66,35 +72,66 @@ class ShareService : Service() {
         }
     }
 
+    // ---------------------------------------------------------------- 보내는 곳
+
+    abstract class Sink {
+        var inflight = 0
+        var seq = -1L
+        abstract fun watching(): Boolean
+        abstract fun sendText(s: String)
+        abstract fun sendBytes(b: ByteArray)
+    }
+
+    /** PC 호스트 연결 */
+    private inner class PcSink(val ws: WebSocket) : Sink() {
+        var ready = false
+        var viewers = 0
+        override fun watching() = ready && viewers > 0
+        override fun sendText(s: String) { ws.send(s) }
+        override fun sendBytes(b: ByteArray) { ws.send(b.toByteString()) }
+    }
+
+    /** 이 폰 서버에 직접 접속한 기기 (다른 폰, 브라우저) */
+    inner class LocalSink(private val conn: LocalServer.Conn) : Sink() {
+        @Volatile var authed = false
+        override fun watching() = authed
+        override fun sendText(s: String) { runCatching { conn.safeSend(s) }.onFailure { close() } }
+        override fun sendBytes(b: ByteArray) { runCatching { conn.safeSend(b) }.onFailure { close() } }
+        fun close() = conn.safeClose()
+    }
+
     private lateinit var thread: HandlerThread
     private lateinit var handler: Handler
     private val main = Handler(Looper.getMainLooper())
+    private val sinks = CopyOnWriteArrayList<Sink>()
 
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private var reader: ImageReader? = null
+    private var server: LocalServer? = null
     private var held: Image? = null
     private var bitmap: Bitmap? = null
     private var lastJpeg: ByteArray? = null
     private var lastW = 0
     private var lastH = 0
+    private var frameSeq = 0L
 
     private var realW = 0
     private var realH = 0
     private var dpi = 0
 
-    private var ws: WebSocket? = null
-    private var inflight = 0
+    private var pc: PcSink? = null
     private var lastSent = 0L
     private var sendScheduled = false
     private var backoff = 1000L
     private var stopped = false
-    private var authFailed = false
+    private var pcAuthFailed = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         thread = HandlerThread("share").also { it.start() }
         handler = Handler(thread.looper)
     }
@@ -105,7 +142,7 @@ class ShareService : Service() {
             return START_NOT_STICKY
         }
         createChannel()
-        val notification = buildNotification("PC 연결 중…")
+        val notification = buildNotification("시작하는 중…")
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
@@ -118,12 +155,7 @@ class ShareService : Service() {
             } else {
                 @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
             }
-            if (data == null) {
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            val mpm = getSystemService(MediaProjectionManager::class.java)
-            val p = mpm.getMediaProjection(code, data)
+            val p = data?.let { getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, it) }
             if (p == null) {
                 stopSelf()
                 return START_NOT_STICKY
@@ -136,9 +168,10 @@ class ShareService : Service() {
             }, handler)
             running = true
             lastError = null
+            startServer()
             handler.post {
                 setupDisplay()
-                connect()
+                connectPc()
             }
         }
         notifyStatus()
@@ -147,17 +180,20 @@ class ShareService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        handler.post { if (!stopped) setupDisplay() }  // 화면 회전
+        handler.post { if (!stopped) setupDisplay() }  // 화면 회전, 폴드 펼침/접힘
     }
 
     override fun onDestroy() {
         stopped = true
+        instance = null
         running = false
-        connected = false
-        viewers = 0
+        pcConnected = false
+        watchers = 0
+        runCatching { server?.stop() }
+        server = null
         handler.post {
-            ws?.close(1000, "stop")
-            ws = null
+            pc?.ws?.close(1000, "stop"); pc = null
+            sinks.clear()
             held?.close(); held = null
             display?.release(); display = null
             reader?.close(); reader = null
@@ -166,6 +202,15 @@ class ShareService : Service() {
         }
         notifyStatus()
         super.onDestroy()
+    }
+
+    private fun startServer() {
+        serverError = null
+        try {
+            server = LocalServer(this, DEFAULT_PORT).also { it.start(0, true) }
+        } catch (e: Exception) {
+            serverError = "다른 기기용 연결을 열지 못했어요 (${e.message})"
+        }
     }
 
     // ---------------------------------------------------------------- 캡처
@@ -215,11 +260,11 @@ class ShareService : Service() {
         trySend()
     }
 
-    private fun canSend() = viewers > 0 && connected && ws != null && inflight < 2
+    private fun ready(s: Sink) = s.watching() && s.inflight < 2
 
     private fun trySend() {
         val img = held ?: return
-        if (!canSend()) return
+        if (sinks.none { ready(it) }) return
         val wait = 1000L / FPS - (SystemClock.uptimeMillis() - lastSent)
         if (wait > 0) {
             if (!sendScheduled) {
@@ -229,11 +274,26 @@ class ShareService : Service() {
             return
         }
         held = null
-        val jpeg = try { encode(img) } catch (e: Exception) { null } finally { img.close() }
-        if (jpeg != null) sendFrame(jpeg, lastW, lastH)
+        val ok = try { encode(img); true } catch (e: Exception) { false } finally { img.close() }
+        if (!ok) return
+        frameSeq++
+        lastSent = SystemClock.uptimeMillis()
+        sinks.forEach { if (ready(it)) deliver(it) }
     }
 
-    private fun encode(img: Image): ByteArray {
+    private fun deliver(s: Sink) {
+        val jpeg = lastJpeg ?: return
+        try {
+            s.sendText(JSONObject().put("type", "frame").put("w", lastW).put("h", lastH).put("bytes", jpeg.size).toString())
+            s.sendBytes(jpeg)
+            s.inflight++
+            s.seq = frameSeq
+        } catch (e: Exception) {
+            removeSink(s)
+        }
+    }
+
+    private fun encode(img: Image) {
         val plane = img.planes[0]
         val pixelStride = plane.pixelStride
         val rowPadding = plane.rowStride - pixelStride * img.width
@@ -252,36 +312,108 @@ class ShareService : Service() {
         src.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
         if (src !== bmp) src.recycle()
         lastW = img.width; lastH = img.height
-        return out.toByteArray().also { lastJpeg = it }
+        lastJpeg = out.toByteArray()
     }
 
-    private fun sendFrame(jpeg: ByteArray, w: Int, h: Int) {
-        val sock = ws ?: return
-        sock.send(JSONObject().put("type", "frame").put("w", w).put("h", h).put("bytes", jpeg.size).toString())
-        sock.send(jpeg.toByteString())
-        inflight++
-        lastSent = SystemClock.uptimeMillis()
+    /** 새로 보기 시작한 곳: 화면이 그대로면 새 이미지가 안 오므로 마지막 화면을 바로 보냄 */
+    private fun startWatching(s: Sink) {
+        s.inflight = 0
+        s.seq = -1
+        if (held == null && lastJpeg != null) deliver(s)
+        trySend()
+        updateWatchers()
     }
 
-    /** 화면이 안 바뀌어서 새 이미지가 없을 때, 마지막 화면을 다시 보냄 */
-    private fun sendCachedIfIdle() {
-        if (held == null && canSend()) lastJpeg?.let { sendFrame(it, lastW, lastH) }
+    private fun onAck(s: Sink) {
+        s.inflight = max(0, s.inflight - 1)
+        if (s.seq < frameSeq && held == null && ready(s)) deliver(s)
         trySend()
     }
 
-    // ---------------------------------------------------------------- 연결
+    private fun onInput(m: JSONObject) {
+        val w = realW; val h = realH
+        main.post { ControlAccessibilityService.instance?.handle(m, w, h) }
+    }
 
-    private fun connect() {
-        if (stopped || authFailed) return
-        val host = Prefs.host(this)
-        val token = Prefs.token(this)
-        if (host == null || token == null) {
-            lastError = "PC와 페어링되어 있지 않아요"
-            main.post { stopSelf() }
-            return
+    private fun statusJson() = JSONObject().put("type", "status")
+        .put("accessibility", ControlAccessibilityService.isEnabled).toString()
+
+    private fun updateWatchers() {
+        watchers = sinks.count { it.watching() }
+        notifyStatus()
+        updateNotification()
+    }
+
+    // ---------------------------------------------------------------- 직접 접속 (다른 폰/브라우저)
+
+    fun addLocal(s: LocalSink) { handler.post { sinks.add(s) } }
+
+    fun removeSink(s: Sink) {
+        handler.post {
+            if (sinks.remove(s)) updateWatchers()
         }
+    }
+
+    fun onLocalMessage(s: LocalSink, text: String) {
+        val m = runCatching { JSONObject(text) }.getOrNull() ?: return
+        handler.post {
+            if (!sinks.contains(s)) return@post
+            val type = m.optString("type")
+            if (!s.authed) {
+                when (type) {
+                    "pair" -> {
+                        val (token, err) = HostAuth.pair(this, m.optString("code"), m.optString("name"))
+                        if (token == null) {
+                            s.sendText(JSONObject().put("type", "auth_fail").put("reason", "bad_code").put("message", err).toString())
+                            s.close()
+                            return@post
+                        }
+                        s.sendText(JSONObject().put("type", "paired").put("token", token).put("host_name", Net.deviceName).toString())
+                        notifyStatus()
+                    }
+                    "hello" -> {
+                        if (HostAuth.verify(this, m.optString("token")) == null) {
+                            s.sendText(JSONObject().put("type", "auth_fail").put("reason", "unknown_device")
+                                .put("message", "이 기기는 연결 허용 목록에 없어요. 다시 페어링해주세요.").toString())
+                            s.close()
+                            return@post
+                        }
+                    }
+                    else -> { s.close(); return@post }
+                }
+                s.authed = true
+                s.sendText(JSONObject().put("type", "welcome").put("host", Net.deviceName).toString())
+                s.sendText(statusJson())
+                startWatching(s)
+                return@post
+            }
+            when (type) {
+                "ack" -> onAck(s)
+                "refresh" -> { if (held == null && lastJpeg != null && s.inflight < 2) deliver(s); trySend() }
+                in INPUT_TYPES -> {
+                    onInput(m)
+                    if (!ControlAccessibilityService.isEnabled) s.sendText(statusJson())
+                }
+            }
+        }
+    }
+
+    /** 연결 허용을 해제한 기기는 바로 끊음 */
+    fun dropUntrusted() {
+        handler.post {
+            // 토큰을 기억하지 않으므로, 해제 시 모든 직접 연결을 끊고 다시 인증하게 함
+            sinks.filterIsInstance<LocalSink>().forEach { it.close() }
+        }
+    }
+
+    // ---------------------------------------------------------------- PC 연결
+
+    private fun connectPc() {
+        if (stopped || pcAuthFailed) return
+        val host = Prefs.host(this) ?: return
+        val token = Prefs.token(this) ?: return
         val req = Request.Builder().url("ws://$host/phone/ws").build()
-        ws = Net.client.newWebSocket(req, object : WebSocketListener() {
+        val ws = Net.client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send(JSONObject()
                     .put("type", "phone_hello")
@@ -292,66 +424,59 @@ class ShareService : Service() {
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val m = runCatching { JSONObject(text) }.getOrNull() ?: return
-                handler.post { if (webSocket === ws) onMessage(m) }
+                handler.post { if (webSocket === pc?.ws) onPcMessage(m) }
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = lost(webSocket)
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = lost(webSocket)
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = pcLost(webSocket)
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = pcLost(webSocket)
         })
+        val sink = PcSink(ws)
+        pc = sink
+        sinks.add(sink)
     }
 
-    private fun lost(sock: WebSocket) {
+    private fun pcLost(ws: WebSocket) {
         handler.post {
-            if (sock !== ws) return@post
-            ws = null
-            connected = false
-            viewers = 0
-            inflight = 0
-            notifyStatus()
-            updateNotification()
-            if (!stopped && !authFailed) {
-                handler.postDelayed({ connect() }, backoff)
+            val s = pc ?: return@post
+            if (s.ws !== ws) return@post
+            sinks.remove(s)
+            pc = null
+            pcConnected = false
+            updateWatchers()
+            if (!stopped && !pcAuthFailed) {
+                handler.postDelayed({ connectPc() }, backoff)
                 backoff = min(backoff * 2, 30_000L)
             }
         }
     }
 
-    private fun onMessage(m: JSONObject) {
-        when (m.optString("type")) {
+    private fun onPcMessage(m: JSONObject) {
+        val s = pc ?: return
+        when (val type = m.optString("type")) {
             "ready" -> {
-                connected = true
+                s.ready = true
+                pcConnected = true
                 backoff = 1000L
-                lastError = null
-                sendStatus()
-                notifyStatus(); updateNotification()
+                s.sendText(statusJson())
+                updateWatchers()
             }
             "auth_fail" -> {
-                authFailed = true
-                lastError = m.optString("message", "PC가 이 폰을 거부했어요. 다시 페어링해주세요.")
-                main.post { stopSelf() }
+                pcAuthFailed = true
+                lastError = "PC가 이 폰을 거부했어요. PC를 다시 추가해주세요."
+                notifyStatus()
             }
             "viewers" -> {
-                viewers = m.optInt("count", 0)
-                inflight = 0
-                notifyStatus(); updateNotification()
-                if (viewers > 0) { sendStatus(); sendCachedIfIdle() }
+                val was = s.watching()
+                s.viewers = m.optInt("count", 0)
+                if (s.watching() && !was) { s.sendText(statusJson()); startWatching(s) } else updateWatchers()
             }
-            "ack" -> {
-                inflight = max(0, inflight - 1)
-                trySend()
-            }
-            "refresh" -> sendCachedIfIdle()
-            "tap", "longpress", "swipe", "scroll", "global", "text", "key" -> {
-                val w = realW; val h = realH
-                main.post { ControlAccessibilityService.instance?.handle(m, w, h) }
-                if (ControlAccessibilityService.instance == null) sendStatus()
+            "ack" -> onAck(s)
+            "refresh" -> { if (held == null && lastJpeg != null && s.inflight < 2) deliver(s); trySend() }
+            else -> if (type in INPUT_TYPES) {
+                onInput(m)
+                if (!ControlAccessibilityService.isEnabled) s.sendText(statusJson())
             }
         }
-    }
-
-    private fun sendStatus() {
-        ws?.send(JSONObject().put("type", "status")
-            .put("accessibility", ControlAccessibilityService.isEnabled).toString())
     }
 
     // ---------------------------------------------------------------- 알림
@@ -376,7 +501,7 @@ class ShareService : Service() {
         )
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_launcher)
-            .setContentTitle("Watch-Video 폰 화면 공유")
+            .setContentTitle("Watch-Video 화면 공유 중")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(open)
@@ -385,11 +510,7 @@ class ShareService : Service() {
     }
 
     private fun updateNotification() {
-        val text = when {
-            !connected -> "PC 연결 중…"
-            viewers > 0 -> "PC에서 이 폰을 보는 중"
-            else -> "대기 중 — PC에서 열면 바로 보여요"
-        }
+        val text = if (watchers > 0) "다른 기기에서 이 폰을 보는 중 ($watchers)" else "대기 중 — 연결하면 바로 보여요"
         getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
     }
 }
