@@ -12,8 +12,9 @@ function parse(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 const settings = Object.assign(
-  { mode: 'trackpad', sensitivity: 1.3, quality: 'medium', fps: 15, monitor: 0 },
+  { mode: 'trackpad', sensitivity: 1.3, quality: 'medium', fps: 24, monitor: 0 },
   parse(lsGet(SETTINGS_KEY)));
+if (!settings.v2) { if (settings.fps === 15) settings.fps = 24; settings.v2 = true; }
 const saveSettings = () => lsSet(SETTINGS_KEY, JSON.stringify(settings));
 
 const stage = $('#stage');
@@ -106,6 +107,9 @@ function onJson(m) {
     case 'frame':
       pendingInfo = m;
       break;
+    case 'cursor':
+      onServerCursor(m);
+      break;
   }
 }
 
@@ -115,17 +119,19 @@ function onFrame(blob) {
   byteCount += blob.size;
   decodeChain = decodeChain.then(async () => {
     const bmp = await createImageBitmap(blob);
-    if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-      canvas.width = bmp.width;
-      canvas.height = bmp.height;
-      frameW = bmp.width;
-      frameH = bmp.height;
+    // 서버는 바뀐 부분만 보낼 수 있음: info.w/h = 전체 크기, info.x/y = 이 조각의 위치
+    const W = (info && info.w) || bmp.width, H = (info && info.h) || bmp.height;
+    if (canvas.width !== W || canvas.height !== H) {
+      canvas.width = W;
+      canvas.height = H;
+      frameW = W;
+      frameH = H;
       applyView();
     }
-    ctx.drawImage(bmp, 0, 0);
+    ctx.drawImage(bmp, (info && info.x) || 0, (info && info.y) || 0);
     bmp.close && bmp.close();
     frameCount++;
-    if (info) { cursor = { x: info.cx, y: info.cy }; followCursor(); }
+    if (info) onServerCursor({ cx: info.cx, cy: info.cy });
     if (!gotFirstFrame) { gotFirstFrame = true; setStatus(''); }
   }).catch(() => {}).then(() => send({ type: 'ack' }));
 }
@@ -181,6 +187,7 @@ function applyView() {
   view.ox = w <= r.width ? (r.width - w) / 2 : clamp(view.ox, r.width - w, 0);
   view.oy = h <= r.height ? (r.height - h) / 2 : clamp(view.oy, r.height - h, 0);
   canvas.style.transform = `translate(${view.ox}px, ${view.oy}px) scale(${s})`;
+  drawCursor();
 }
 function zoomAt(p, newZ) {
   const s0 = scale();
@@ -199,6 +206,32 @@ function followCursor() {
   if (py < m) view.oy += m - py; else if (py > r.height - m) view.oy -= py - (r.height - m);
   applyView();
 }
+// ---- 커서: 화면 사진을 기다리지 않고 바로 그림 (터치패드 모드는 손가락 움직임으로 미리 예측)
+const cursorEl = $('#cursor');
+let moveSeq = 0;          // 보낸 mouse_rel 번호
+let lastLocalMove = 0;
+function drawCursor() {
+  if (!cursor || !frameW || cursor.x < 0 || cursor.x > 1 || cursor.y < 0 || cursor.y > 1) { cursorEl.style.display = 'none'; return; }
+  const s = scale();
+  cursorEl.style.display = 'block';
+  cursorEl.style.transform = `translate(${view.ox + cursor.x * frameW * s}px, ${view.oy + cursor.y * frameH * s}px)`;
+}
+function onServerCursor(m) {
+  if (m.cx == null) return;
+  if (m.seq != null) { if (m.seq !== moveSeq) return; }            // 아직 반영 안 된 움직임이 있음
+  else if (performance.now() - lastLocalMove < 300) return;          // 손가락 움직이는 중엔 예측 우선
+  cursor = { x: m.cx, y: m.cy };
+  drawCursor();
+  followCursor();
+}
+function predictCursor(nx, ny) {
+  if (!cursor) return;
+  cursor = { x: clamp(cursor.x + nx, 0, 1), y: clamp(cursor.y + ny, 0, 1) };
+  lastLocalMove = performance.now();
+  drawCursor();
+  followCursor();
+}
+
 function toNorm(p) {
   const s = scale();
   return {
@@ -214,7 +247,9 @@ function flushRel() {
   if (relRaf) { cancelAnimationFrame(relRaf); relRaf = 0; }
   if (!relAcc.x && !relAcc.y) return;
   const s = scale(), k = settings.sensitivity;
-  send({ type: 'mouse_rel', dx: relAcc.x * k / s / frameW, dy: relAcc.y * k / s / frameH });
+  const nx = relAcc.x * k / s / frameW, ny = relAcc.y * k / s / frameH;
+  send({ type: 'mouse_rel', dx: nx, dy: ny, seq: ++moveSeq });
+  predictCursor(nx, ny);
   relAcc = { x: 0, y: 0 };
 }
 function queueRel(dx, dy) {
@@ -224,7 +259,11 @@ function queueRel(dx, dy) {
 let absPending = null, absRaf = 0;
 function flushAbs() {
   if (absRaf) { cancelAnimationFrame(absRaf); absRaf = 0; }
-  if (absPending) { send({ type: 'mouse_move', ...absPending }); absPending = null; }
+  if (absPending) {
+    send({ type: 'mouse_move', ...absPending, seq: ++moveSeq });
+    cursor = { x: absPending.x, y: absPending.y }; lastLocalMove = performance.now(); drawCursor();
+    absPending = null;
+  }
 }
 function queueAbs(n) {
   absPending = n;

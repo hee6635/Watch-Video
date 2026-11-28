@@ -54,7 +54,7 @@ class ShareService : Service() {
         private const val CHANNEL = "share"
         private const val NOTIF_ID = 1
         private const val MAX_DIM = 1280
-        private const val FPS = 15
+        private const val FPS = 20
         private const val JPEG_QUALITY = 60
         private val INPUT_TYPES = setOf("tap", "longpress", "swipe", "scroll", "global", "text", "key")
 

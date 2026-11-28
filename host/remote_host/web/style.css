@@ -41,6 +41,8 @@ input, select { background: var(--surface-2); border: 1px solid var(--line); bor
 #stage { position: relative; flex: 1; overflow: hidden; touch-action: none; background: #000;
   user-select: none; -webkit-user-select: none; }
 #screen { position: absolute; left: 0; top: 0; transform-origin: 0 0; image-rendering: auto; }
+#cursor { position: absolute; left: 0; top: 0; pointer-events: none; will-change: transform;
+  filter: drop-shadow(0 1px 1px rgba(0,0,0,.5)); }
 .status { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
   background: rgba(20, 24, 30, .88); padding: 12px 18px; border-radius: 12px; pointer-events: none;
   text-align: center; max-width: calc(100% - 32px); }

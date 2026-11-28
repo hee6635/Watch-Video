@@ -4,6 +4,7 @@
 """
 import io
 import logging
+import math
 import os
 import time
 
@@ -18,8 +19,6 @@ QUALITY = {
     "high": (1920, 80),
     "max": (0, 88),
 }
-
-_ARROW = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)]
 
 
 class MssCapturer:
@@ -66,19 +65,64 @@ def make_capturer():
     return MssCapturer()
 
 
-def encode_frame(size, raw, quality_key, cursor_in_image=None):
+def diff_box(a, b, w, h, strips=16):
+    """두 BGRX 화면에서 바뀐 영역 (x0, y0, x1, y1) 을 찾음. 같으면 None."""
+    if a == b:
+        return None
+    stride = w * 4
+    top = 0
+    while top < h and a[top * stride:(top + 1) * stride] == b[top * stride:(top + 1) * stride]:
+        top += 1
+    if top == h:
+        return None
+    bottom = h - 1
+    while bottom > top and a[bottom * stride:(bottom + 1) * stride] == b[bottom * stride:(bottom + 1) * stride]:
+        bottom -= 1
+    sw = -(-w // strips)
+
+    def strip_changed(i):
+        x0, x1 = i * sw * 4, min(w, (i + 1) * sw) * 4
+        for y in range(top, bottom + 1):
+            o = y * stride
+            if a[o + x0:o + x1] != b[o + x0:o + x1]:
+                return True
+        return False
+
+    left = 0
+    while left < strips - 1 and not strip_changed(left):
+        left += 1
+    right = strips - 1
+    while right > left and not strip_changed(right):
+        right -= 1
+    return left * sw, top, min(w, (right + 1) * sw), bottom + 1
+
+
+def encode_frame(size, raw, quality_key, box=None):
+    """JPEG 인코딩. box 가 있으면 그 부분만 (변경 영역 전송).
+
+    반환: (jpeg, 출력 전체 가로, 세로, (dx, dy, dw, dh) 출력 좌표에서 이 조각의 위치)
+    """
     max_w, q = QUALITY.get(quality_key, QUALITY["medium"])
-    img = Image.frombuffer("RGB", size, raw, "raw", "BGRX", 0, 1)
     w, h = size
-    if max_w and w > max_w:
-        img = img.resize((max_w, round(h * max_w / w)), Image.BILINEAR)
-    if cursor_in_image:
-        cx, cy = cursor_in_image
-        cx *= img.width
-        cy *= img.height
-        if 0 <= cx < img.width and 0 <= cy < img.height:
-            pts = [(cx + x, cy + y) for x, y in _ARROW]
-            ImageDraw.Draw(img).polygon(pts, fill="white", outline="black")
+    img = Image.frombuffer("RGB", size, raw, "raw", "BGRX", 0, 1)
+    s = max_w / w if max_w and w > max_w else 1.0
+    ow, oh = round(w * s), round(h * s)
+    region = None
+    if box is not None:
+        x0, y0, x1, y1 = box
+        dx0, dy0 = max(0, int(x0 * s) - 1), max(0, int(y0 * s) - 1)
+        dx1, dy1 = min(ow, math.ceil(x1 * s) + 1), min(oh, math.ceil(y1 * s) + 1)
+        dw, dh = dx1 - dx0, dy1 - dy0
+        if dw * dh < ow * oh * 0.5:
+            if s == 1.0:
+                region = img.crop((dx0, dy0, dx1, dy1))
+            else:
+                src = (dx0 / s, dy0 / s, min(w, dx1 / s), min(h, dy1 / s))
+                region = img.resize((dw, dh), Image.BILINEAR, box=src)
+            pos = (dx0, dy0, dw, dh)
+    if region is None:
+        region = img if s == 1.0 else img.resize((ow, oh), Image.BILINEAR)
+        pos = (0, 0, ow, oh)
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=q)
-    return buf.getvalue(), img.width, img.height
+    region.save(buf, "JPEG", quality=q)
+    return buf.getvalue(), ow, oh, pos

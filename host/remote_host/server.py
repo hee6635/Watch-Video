@@ -16,7 +16,7 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 from . import phone_relay
-from .capture import QUALITY, encode_frame, make_capturer
+from .capture import QUALITY, diff_box, encode_frame, make_capturer
 
 log = logging.getLogger(__name__)
 
@@ -119,11 +119,12 @@ class Session:
         self.monitors = []
         self.monitor = 0
         self.quality = "medium"
-        self.fps = 15
+        self.fps = 24
         self.rect = None
         self.force = True
         self.last_raw = None
         self.last_sig = None
+        self.last_cur = None
         self.inflight = 0
         self.ack = asyncio.Event()
 
@@ -143,17 +144,27 @@ class Session:
         rect = mons[idx]
         self.rect = rect
         size, raw = self.capturer.grab(rect)
-        cx, cy = self.input.get_cursor_pos()
-        ncur = ((cx - rect["left"]) / rect["width"], (cy - rect["top"]) / rect["height"])
-        sig = (idx, ncur, self.quality)
-        if not self.force and sig == self.last_sig and raw == self.last_raw:
-            return None
+        ncur = self._norm_cursor(*self.input.get_cursor_pos())
+        sig = (idx, self.quality, size)
+        box = None
+        if not self.force and sig == self.last_sig and self.last_raw is not None:
+            box = diff_box(self.last_raw, raw, *size)
+            if box is None:  # 화면은 그대로 — 커서만 움직였으면 커서 위치만 보냄
+                if ncur != self.last_cur:
+                    self.last_cur = ncur
+                    return None, {"type": "cursor", "cx": ncur[0], "cy": ncur[1]}
+                return None
         self.force = False
-        self.last_sig, self.last_raw = sig, raw
-        jpeg, w, h = encode_frame(size, raw, self.quality, ncur)
-        info = {"type": "frame", "w": w, "h": h, "cx": ncur[0], "cy": ncur[1],
+        self.last_sig, self.last_raw, self.last_cur = sig, raw, ncur
+        jpeg, w, h, (dx, dy, dw, dh) = encode_frame(size, raw, self.quality, box)
+        info = {"type": "frame", "w": w, "h": h, "x": dx, "y": dy, "pw": dw, "ph": dh,
+                "full": (dw, dh) == (w, h), "cx": ncur[0], "cy": ncur[1],
                 "monitor": idx, "bytes": len(jpeg)}
         return jpeg, info
+
+    def _norm_cursor(self, x, y):
+        r = self.rect
+        return (round((x - r["left"]) / r["width"], 5), round((y - r["top"]) / r["height"], 5))
 
     # ---- 스트림 -------------------------------------------------------
     async def _stream(self):
@@ -170,8 +181,9 @@ class Session:
             if res:
                 jpeg, info = res
                 await self.ws.send_str(json.dumps(info))
-                await self.ws.send_bytes(jpeg)
-                self.inflight += 1
+                if jpeg is not None:
+                    await self.ws.send_bytes(jpeg)
+                    self.inflight += 1
             await asyncio.sleep(max(0.01, 1 / self.fps - (loop.time() - t0)))
 
     async def run(self):
@@ -225,6 +237,14 @@ class Session:
         if "x" in d and "y" in d:
             self.input.move_abs(*self._to_screen(d["x"], d["y"]))
 
+    def _echo_cursor(self, seq=None):
+        """입력 직후 커서 위치를 바로 알려줌 (화면 사진을 기다리지 않게)"""
+        cx, cy = self._norm_cursor(*self.input.get_cursor_pos())
+        msg = {"type": "cursor", "cx": cx, "cy": cy}
+        if seq is not None:
+            msg["seq"] = seq
+        asyncio.ensure_future(self.ws.send_str(json.dumps(msg)))
+
     def handle(self, d):
         t = d.get("type")
         inp = self.input
@@ -243,6 +263,7 @@ class Session:
             self.force = True
         elif t == "mouse_move":
             self._move_if(d)
+            self._echo_cursor(d.get("seq"))
         elif t == "mouse_rel":
             r = self.rect
             cx, cy = inp.get_cursor_pos()
@@ -251,6 +272,7 @@ class Session:
             x = min(max(x, r["left"]), r["left"] + r["width"] - 1)
             y = min(max(y, r["top"]), r["top"] + r["height"] - 1)
             inp.move_abs(x, y)
+            self._echo_cursor(d.get("seq"))
         elif t == "button":
             self._move_if(d)
             inp.button(str(d.get("button", "left")), bool(d.get("down")))
