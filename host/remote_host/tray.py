@@ -33,8 +33,14 @@ class Tray:
 
     def _status_text(self, _item=None):
         names = self.hub.connected_names()
-        if names:
-            return "접속 중: " + ", ".join(names)
+        phones = [p.device["name"] for p in list(self.hub.phones.values())]
+        if names or phones:
+            parts = []
+            if names:
+                parts.append("PC 조작 중: " + ", ".join(names))
+            if phones:
+                parts.append("폰 공유 대기: " + ", ".join(phones))
+            return " / ".join(parts)
         code, _ = self.hub.auth.pairing_status()
         if code:
             return f"페어링 코드: {code}"
@@ -47,6 +53,7 @@ class Tray:
             pystray.Menu.SEPARATOR,
             M("새 폰 연결 (페어링 코드)", self._pair),
             M("관리 페이지 열기", self._open_admin, default=True),
+            M("내 폰 화면 보기", lambda *_: webbrowser.open(self.hub.phone_url())),
         ]
         if autostart.supported():
             items.append(M("Windows 시작 시 자동 실행", self._toggle_autostart,

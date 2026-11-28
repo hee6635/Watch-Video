@@ -3,3 +3,7 @@ __pycache__/
 build/
 dist/
 *.spec
+.gradle/
+android/**/build/
+local.properties
+.idea/

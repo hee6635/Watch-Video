@@ -1,6 +1,8 @@
-# Watch-Video — 폰으로 내 Windows PC 보기 & 조작
+# Watch-Video — 내 폰 ↔ 내 Windows PC 양방향 원격 조작
 
-안드로이드 폰의 크롬에서 내 PC 화면을 실시간으로 보고, 터치로 마우스·키보드를 조작합니다.
+- **폰 → PC**: 폰에서 PC 화면을 보고 터치로 마우스·키보드 조작
+- **PC → 폰**: PC 브라우저에서 폰 화면을 보고 마우스로 탭·스와이프·글자 입력
+
 **처음 한 번만 페어링하면 이후에는 승인 없이 자동으로 연결**됩니다.
 
 ```
@@ -21,6 +23,21 @@
 5. 트레이 아이콘 우클릭 → **Windows 시작 시 자동 실행** 체크 (PC 켜면 항상 대기)
 
 ## 2. 폰 설정 (한 번만)
+
+### 방법 A — 안드로이드 앱 (권장, 양방향)
+
+1. 폰에서 이 저장소의 **Releases → `android-latest` → `WatchVideo.apk`** 를 받아 설치
+   (처음이면 "출처를 알 수 없는 앱 설치 허용"이 필요해요)
+2. 앱 실행 → PC 주소와 페어링 코드 입력 → 연결
+3. **PC 조작하기**: 폰으로 PC 조작
+4. **폰 화면 공유 시작** → 안드로이드의 "화면 공유 허용" → 이제 PC 트레이 아이콘 → **내 폰 화면 보기**
+5. PC에서 폰을 조작하려면 앱의 **조작 권한 켜기** → 설정 > 접근성 > *Watch-Video 원격 조작* 켜기
+
+> 안드로이드 보안 정책상 **화면 공유 허용은 폰을 재부팅한 뒤 한 번씩** 직접 눌러야 해요.
+> 한 번 켜두면 끌 때까지 백그라운드에서 대기하고, PC에서 열 때만 화면을 보내요 (배터리 절약).
+> 공유 중에는 알림창에 항상 표시되고, 알림의 "공유 중지"로 바로 끌 수 있어요.
+
+### 방법 B — 크롬만 사용 (폰 → PC 방향만)
 
 1. 폰이 PC와 **같은 와이파이**인지 확인
 2. 크롬에서 관리 페이지에 나온 주소 열기 (예: `http://192.168.0.10:8765`)
@@ -70,5 +87,10 @@ pip install -r requirements.txt
 python -m remote_host --fake --no-tray --port 8765 -v   # 가짜 화면/입력으로 테스트 (Windows 아니어도 됨)
 ```
 
-구조: `remote_host/server.py`(스트림·입력 프로토콜), `capture.py`(mss 캡처·JPEG), `input_control.py`(SendInput),
-`auth.py`(페어링·토큰), `tray.py`(트레이), `web/`(폰 화면).
+구조: `remote_host/server.py`(스트림·입력 프로토콜), `phone_relay.py`(폰 화면 중계), `web/phone.html`(PC에서 보는 폰 화면), `capture.py`(mss 캡처·JPEG), `input_control.py`(SendInput),
+`auth.py`(페어링·토큰), `tray.py`(트레이), `web/`(폰에서 여는 PC 조작 화면).
+
+안드로이드 앱(`android/`)은 푸시할 때마다 GitHub Actions가 빌드해서 `android-latest` 릴리스에 올립니다.
+직접 빌드하려면 Android Studio로 `android/` 폴더를 열면 됩니다.
+APK는 저장소에 들어있는 `android/app/watchvideo.keystore` 로 서명되어서 새 버전을 덮어 설치할 수 있어요
+(개인용이라 키 비밀번호가 공개되어 있으니, 다른 사람에게 배포할 앱이면 키를 새로 만드세요).

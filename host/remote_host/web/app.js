@@ -487,5 +487,10 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ---------------------------------------------------------------- 시작
+{
+  // 안드로이드 앱(WebView)이 #token=... 으로 토큰을 넘겨줌
+  const m = location.hash.match(/token=([\w-]+)/);
+  if (m) { lsSet(TOKEN_KEY, m[1]); history.replaceState(null, '', location.pathname); }
+}
 if (lsGet(TOKEN_KEY)) connect();
 else showPair();

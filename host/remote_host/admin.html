@@ -43,6 +43,11 @@
   </section>
 
   <section>
+    <h2>내 폰 화면 보기</h2>
+    <div id="phones" class="muted"></div>
+  </section>
+
+  <section>
     <h2>신뢰하는 기기</h2>
     <p class="muted" style="margin-top:-6px">등록된 폰은 승인 없이 자동으로 연결돼요. 폰을 잃어버렸다면 여기서 해제하세요.</p>
     <ul id="devices"></ul>
@@ -77,6 +82,9 @@ function render() {
     pair.innerHTML = `<p class="muted" style="margin-top:0">버튼을 누르면 5분 동안 6자리 코드가 표시돼요.</p>
       <button class="primary" onclick="act({action:'pair'})">페어링 코드 만들기</button>`;
   }
+  document.getElementById('phones').innerHTML = state.phones.length
+    ? state.phones.map(p => `<div style="margin-bottom:8px"><span class="dot"></span><b>${esc(p.name)}</b> ${p.model ? '(' + esc(p.model) + ')' : ''}</div>`).join('') + `<button class="primary" onclick="window.open('${esc(state.phone_url)}')">폰 화면 열기</button>`
+    : '폰 앱에서 <b>폰 화면 공유</b>를 켜면 여기에 나타나요.';
   const online = new Set(state.connected.map(c => c.id));
   document.getElementById('devices').innerHTML = state.devices.length ? state.devices.map(d => `
     <li><div><div>${online.has(d.id) ? '<span class="dot"></span>' : ''}<b>${esc(d.name)}</b></div>

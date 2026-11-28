@@ -15,6 +15,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
+from . import phone_relay
 from .capture import QUALITY, encode_frame, make_capturer
 
 log = logging.getLogger(__name__)
@@ -66,11 +67,16 @@ class Hub:
         self.port = port
         self.admin_key = secrets.token_urlsafe(16)
         self.sessions = set()
+        self.phones = {}          # device_id -> PhoneLink (폰 → PC 화면 공유)
+        self.phone_viewers = set()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.listeners = []
 
     def admin_url(self):
         return f"http://127.0.0.1:{self.port}/admin?k={self.admin_key}"
+
+    def phone_url(self):
+        return f"http://127.0.0.1:{self.port}/phone?k={self.admin_key}"
 
     def notify(self):
         for fn in list(self.listeners):
@@ -88,6 +94,9 @@ class Hub:
             for s in list(self.sessions):
                 if s.device["id"] == device_id:
                     asyncio.ensure_future(s.ws.close(code=4001, message=b"revoked"))
+            link = self.phones.get(device_id)
+            if link:
+                asyncio.ensure_future(link.ws.close(code=4001, message=b"revoked"))
         if self.loop:
             self.loop.call_soon_threadsafe(_do)
 
@@ -309,6 +318,8 @@ def _admin_state(hub: Hub):
         "pairing_remaining": remaining,
         "devices": hub.auth.devices(),
         "connected": [{"id": s.device["id"], "name": s.device["name"]} for s in hub.sessions],
+        "phones": [{"id": k, "name": v.device["name"], "model": v.model} for k, v in hub.phones.items()],
+        "phone_url": hub.phone_url(),
         "urls": [f"http://{a}:{hub.port}" for a in local_addresses()],
         "now": int(time.time()),
     }
@@ -337,6 +348,16 @@ async def admin_action(request):
     return web.json_response(_admin_state(hub))
 
 
+async def phone_page(request):
+    _check_admin(request)
+    return web.FileResponse(WEB_DIR / "phone.html", headers={"Cache-Control": "no-store"})
+
+
+async def phone_view_ws(request):
+    hub = _check_admin(request)
+    return await phone_relay.viewer_ws_handler(request, hub)
+
+
 async def index(request):
     return web.FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
@@ -357,6 +378,9 @@ def make_app(hub: Hub):
     app.router.add_get("/admin", admin_page)
     app.router.add_get("/admin/api/state", admin_state)
     app.router.add_post("/admin/api/action", admin_action)
+    app.router.add_get("/phone", phone_page)
+    app.router.add_get("/phone/ws", phone_relay.phone_ws_handler)
+    app.router.add_get("/phone/view", phone_view_ws)
     app.router.add_static("/static/", WEB_DIR)
     return app
 
@@ -369,6 +393,8 @@ async def serve(hub: Hub, host="0.0.0.0", stop_event: asyncio.Event | None = Non
     await site.start()
     log.info("서버 시작: 포트 %s  /  폰에서 접속: %s", hub.port,
              ", ".join(f"http://{a}:{hub.port}" for a in local_addresses()) or "(IP 확인 불가)")
+    log.info("관리 페이지 (이 PC에서만): %s", hub.admin_url())
+    log.info("내 폰 화면 보기 (이 PC에서만): %s", hub.phone_url())
     try:
         await (stop_event or asyncio.Event()).wait()
     finally:
