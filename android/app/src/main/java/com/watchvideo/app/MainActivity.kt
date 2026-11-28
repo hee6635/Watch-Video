@@ -178,7 +178,7 @@ class MainActivity : Activity() {
                 layoutParams = weightLp(); setTextColor(DANGER)
                 setOnClickListener {
                     confirm("중계 서버 등록을 해제할까요?") {
-                        RelayPrefs.setConfig(this, null); relayHosts = null
+                        RelayPrefs.setConfig(this@MainActivity, null); relayHosts = null
                         ShareService.instance?.restartRelayLink(); render()
                     }
                 }
