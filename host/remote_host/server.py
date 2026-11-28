@@ -65,7 +65,14 @@ class Hub:
         self.auth = auth
         self.input = input_ctl
         self.port = port
-        self.admin_key = secrets.token_urlsafe(16)
+        # 관리 페이지 키는 저장해 두고 계속 사용 (다시 실행해도 열린 탭이 그대로 동작)
+        with config.lock:
+            key = config.data.get("admin_key")
+            if not key:
+                key = secrets.token_urlsafe(16)
+                config.data["admin_key"] = key
+                config.save()
+        self.admin_key = key
         self.sessions = set()
         self.phones = {}          # device_id -> PhoneLink (폰 → PC 화면 공유)
         self.phone_viewers = set()
@@ -385,12 +392,14 @@ def make_app(hub: Hub):
     return app
 
 
-async def serve(hub: Hub, host="0.0.0.0", stop_event: asyncio.Event | None = None):
+async def serve(hub: Hub, host="0.0.0.0", stop_event: asyncio.Event | None = None, on_started=None):
     hub.loop = asyncio.get_running_loop()
     runner = web.AppRunner(make_app(hub))
     await runner.setup()
     site = web.TCPSite(runner, host, hub.port)
     await site.start()
+    if on_started:
+        on_started()
     log.info("서버 시작: 포트 %s  /  폰에서 접속: %s", hub.port,
              ", ".join(f"http://{a}:{hub.port}" for a in local_addresses()) or "(IP 확인 불가)")
     log.info("관리 페이지 (이 PC에서만): %s", hub.admin_url())

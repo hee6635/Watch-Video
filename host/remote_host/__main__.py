@@ -4,6 +4,9 @@ import logging
 import os
 import sys
 import threading
+import urllib.error
+import urllib.request
+import webbrowser
 
 from . import input_control
 from .auth import AuthManager
@@ -18,6 +21,24 @@ def setup_logging(verbose):
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=handlers)
+
+
+def alert(msg):
+    logging.error(msg)
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, msg, "Watch-Video", 0x30)
+
+
+def existing_instance(port):
+    """이미 이 포트에서 Watch-Video 가 돌고 있으면 True, 다른 프로그램이면 False, 비어 있으면 None"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as r:
+            return b"Watch-Video" in r.read(4096)
+    except OSError as e:
+        if isinstance(e, urllib.error.HTTPError):
+            return False
+        return None
 
 
 def main(argv=None):
@@ -41,11 +62,22 @@ def main(argv=None):
     input_ctl = input_control.FakeInput() if args.fake else input_control.make_input()
     hub = Hub(config, auth, input_ctl, int(config.data["port"]))
 
+    # 중복 실행 방지: 이미 켜져 있으면 그 프로그램의 관리 페이지만 열고 끝냄
+    running = existing_instance(hub.port)
+    if running:
+        logging.info("이미 실행 중이에요. 관리 페이지를 엽니다.")
+        webbrowser.open(hub.admin_url())
+        return
+    if running is False:
+        alert(f"포트 {hub.port}를 다른 프로그램이 쓰고 있어서 시작할 수 없어요.")
+        return
+
     if args.pair or not config.data["devices"]:
         code = auth.start_pairing()
         logging.info("페어링 코드: %s (5분간 유효)", code)
 
     stop = threading.Event()
+    started = threading.Event()
     loop_holder = {}
 
     def run_server():
@@ -53,7 +85,7 @@ def main(argv=None):
             ev = asyncio.Event()
             loop_holder["loop"] = asyncio.get_running_loop()
             loop_holder["event"] = ev
-            await serve(hub, stop_event=ev)
+            await serve(hub, stop_event=ev, on_started=started.set)
         try:
             asyncio.run(_main())
         except Exception:
@@ -68,6 +100,10 @@ def main(argv=None):
 
     t = threading.Thread(target=run_server, name="server", daemon=True)
     t.start()
+    while not started.wait(0.2):
+        if stop.is_set():
+            alert(f"서버를 시작하지 못했어요 (포트 {hub.port}). 로그: {config_dir() / 'host.log'}")
+            return
 
     if args.no_tray:
         try:
