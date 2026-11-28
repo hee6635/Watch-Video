@@ -1,0 +1,67 @@
+name: Windows EXE
+
+on:
+  push:
+    paths:
+      - "host/**"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        working-directory: host
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build EXE
+        working-directory: host
+        run: >
+          python -m PyInstaller --noconfirm --onefile --noconsole --name WatchVideoHost
+          --add-data "remote_host/web;remote_host/web"
+          --add-data "remote_host/admin.html;remote_host"
+          --hidden-import pystray._win32
+          run_host.pyw
+
+      - name: Smoke test (server starts and serves pages)
+        working-directory: host
+        run: |
+          export WATCHVIDEO_CONFIG_DIR="$RUNNER_TEMP/wvcfg"
+          ./dist/WatchVideoHost.exe --no-tray --port 8765 &
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8765/ | grep -q "Watch-Video"; then ok=1; break; fi
+            sleep 1
+          done
+          curl -sf -o /dev/null http://127.0.0.1:8765/static/app.js || ok=0
+          cat "$WATCHVIDEO_CONFIG_DIR/host.log" || true
+          taskkill //F //IM WatchVideoHost.exe || true
+          test "$ok" = 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WatchVideoHost-exe
+          path: host/dist/WatchVideoHost.exe
+
+      - name: Publish to release "windows-latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete windows-latest --yes --cleanup-tag || true
+          gh release create windows-latest host/dist/WatchVideoHost.exe \
+            --target "${{ github.sha }}" --prerelease \
+            --title "Windows PC 프로그램 (최신 빌드)" \
+            --notes "PC에서 WatchVideoHost.exe 를 받아 더블클릭하세요. 파이썬 설치가 필요 없어요. (브랜치: ${{ github.ref_name }}, 커밋: ${{ github.sha }})"

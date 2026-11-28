@@ -30,9 +30,10 @@ B에서 공유가 켜져 있으면 어떤 브라우저든 `http://B주소:8765` 
 
 ## 1. PC 설정 (한 번만)
 
-1. [Python 3.10+](https://www.python.org/downloads/) 설치 — 설치할 때 **"Add python.exe to PATH"** 체크
-2. 이 저장소를 내려받고 `host\start_host.bat` 더블클릭
-   - 또는 `host\build_exe.bat` 으로 `WatchVideoHost.exe` 를 만들어 써도 됩니다 (파이썬 없는 PC에 복사 가능).
+1. 이 저장소의 **Releases → `windows-latest` → `WatchVideoHost.exe`** 를 받아 더블클릭 (파이썬 설치 필요 없음)
+   - "Windows의 PC 보호" 파란 창이 뜨면 **추가 정보 → 실행** (서명 안 된 개인용 프로그램이라 뜨는 경고예요)
+   - 받은 exe는 `C:\WatchVideo` 같은 고정된 폴더에 두세요 (자동 실행이 그 경로를 기억해요)
+   - 파이썬으로 직접 실행하려면: [Python](https://www.python.org/downloads/) 설치("Add python.exe to PATH" 체크) 후 `host\start_host.bat` 더블클릭
 3. 처음 실행하면 **Windows 방화벽 허용** 창이 뜹니다 → **개인 네트워크 허용**
 4. 작업 표시줄 오른쪽 아래에 모니터 모양 트레이 아이콘이 생기고, 관리 페이지가 열리며 **6자리 페어링 코드**가 표시됩니다.
 5. 트레이 아이콘 우클릭 → **Windows 시작 시 자동 실행** 체크 (PC 켜면 항상 대기)
