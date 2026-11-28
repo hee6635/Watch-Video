@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watch-Video 관리</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --fg:#1b1f24; --muted:#5f6b7a; --line:#e3e6ea; --accent:#2563eb; --danger:#c62828; --ok:#1b873f; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111418; --card:#1a1f25; --fg:#e8eaed; --muted:#9aa4b1; --line:#2a313a; --accent:#5b8cff; --danger:#ff6b6b; --ok:#4cc477; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, "Malgun Gothic", sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 24px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px; margin-bottom:16px; }
+  h2 { font-size:16px; margin:0 0 12px; }
+  .code { font:700 44px/1.1 ui-monospace, Consolas, monospace; letter-spacing:8px; margin:6px 0; }
+  .muted { color:var(--muted); }
+  button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.danger { color:var(--danger); }
+  ul { list-style:none; padding:0; margin:0; }
+  li { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-top:1px solid var(--line); }
+  li:first-child { border-top:0; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--ok); margin-right:6px; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Watch-Video 원격 조작</h1>
+  <p class="sub">이 페이지는 이 PC에서만 열려요.</p>
+
+  <section>
+    <h2>폰에서 접속할 주소</h2>
+    <div id="urls" class="muted">불러오는 중…</div>
+    <p class="muted" style="margin:10px 0 0">폰 크롬에서 위 주소를 열고 페어링 코드를 입력하세요. 집 밖에서 쓰려면 PC와 폰에 Tailscale을 설치하고 Tailscale IP(100.x.x.x)로 접속하세요.</p>
+  </section>
+
+  <section>
+    <h2>새 폰 연결</h2>
+    <div id="pair"></div>
+  </section>
+
+  <section>
+    <h2>신뢰하는 기기</h2>
+    <p class="muted" style="margin-top:-6px">등록된 폰은 승인 없이 자동으로 연결돼요. 폰을 잃어버렸다면 여기서 해제하세요.</p>
+    <ul id="devices"></ul>
+  </section>
+</main>
+<script>
+const key = new URLSearchParams(location.search).get('k');
+const fmt = (t) => t ? new Date(t * 1000).toLocaleString('ko-KR') : '-';
+const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let state = null;
+
+async function api(path, body) {
+  const r = await fetch(path + '?k=' + encodeURIComponent(key), body ? {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  } : {});
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+function render() {
+  if (!state) return;
+  document.getElementById('urls').innerHTML = state.urls.length
+    ? state.urls.map(u => `<div><code>${esc(u)}</code></div>`).join('')
+    : '네트워크 주소를 찾지 못했어요.';
+  const pair = document.getElementById('pair');
+  if (state.pairing_code) {
+    const m = Math.floor(state.pairing_remaining / 60), s = String(state.pairing_remaining % 60).padStart(2, '0');
+    pair.innerHTML = `<div class="muted">폰에서 이 코드를 입력하세요 · ${m}:${s} 남음</div>
+      <div class="code">${esc(state.pairing_code)}</div>
+      <button onclick="act({action:'stop_pair'})">페어링 취소</button>`;
+  } else {
+    pair.innerHTML = `<p class="muted" style="margin-top:0">버튼을 누르면 5분 동안 6자리 코드가 표시돼요.</p>
+      <button class="primary" onclick="act({action:'pair'})">페어링 코드 만들기</button>`;
+  }
+  const online = new Set(state.connected.map(c => c.id));
+  document.getElementById('devices').innerHTML = state.devices.length ? state.devices.map(d => `
+    <li><div><div>${online.has(d.id) ? '<span class="dot"></span>' : ''}<b>${esc(d.name)}</b></div>
+    <div class="muted">등록 ${fmt(d.created)} · 마지막 접속 ${fmt(d.last_seen)}</div></div>
+    <button class="danger" onclick="revoke('${esc(d.id)}','${esc(d.name)}')">해제</button></li>`).join('')
+    : '<li class="muted">아직 등록된 기기가 없어요.</li>';
+}
+
+async function act(body) { state = await api('/admin/api/action', body); render(); }
+function revoke(id, name) { if (confirm(`'${name}' 기기를 해제할까요? 다시 쓰려면 페어링해야 해요.`)) act({action:'revoke', id}); }
+async function poll() { try { state = await api('/admin/api/state'); render(); } catch (e) {} }
+poll(); setInterval(poll, 1000);
+</script>
+</body>
+</html>

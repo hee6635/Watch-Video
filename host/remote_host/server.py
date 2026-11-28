@@ -1,0 +1,375 @@
+"""HTTP + WebSocket 서버.
+
+/            폰에서 여는 조작 화면 (web/)
+/ws          화면 스트림 + 입력 (토큰 또는 페어링 코드로 인증)
+/admin       PC에서만 열리는 관리 페이지 (127.0.0.1 + 비밀 키)
+"""
+import asyncio
+import json
+import logging
+import secrets
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+from .capture import QUALITY, encode_frame, make_capturer
+
+log = logging.getLogger(__name__)
+
+HERE = Path(__file__).resolve().parent
+WEB_DIR = HERE / "web"
+ADMIN_HTML = HERE / "admin.html"
+MAX_INFLIGHT = 2
+
+
+def _num(v, default=0.0, lo=None, hi=None):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return default
+    if v != v:  # NaN
+        return default
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+def local_addresses():
+    addrs = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addrs.add(info[4][0])
+    except OSError:
+        pass
+    try:  # 기본 경로의 IP
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            addrs.add(s.getsockname()[0])
+    except OSError:
+        pass
+    addrs.discard("127.0.0.1")
+    return sorted(addrs, key=lambda a: (not a.startswith("192.168."), a))
+
+
+class Hub:
+    """서버 전체 상태. 트레이(다른 스레드)에서도 사용합니다."""
+
+    def __init__(self, config, auth, input_ctl, port):
+        self.config = config
+        self.auth = auth
+        self.input = input_ctl
+        self.port = port
+        self.admin_key = secrets.token_urlsafe(16)
+        self.sessions = set()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.listeners = []
+
+    def admin_url(self):
+        return f"http://127.0.0.1:{self.port}/admin?k={self.admin_key}"
+
+    def notify(self):
+        for fn in list(self.listeners):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def connected_names(self):
+        return [s.device["name"] for s in list(self.sessions)]
+
+    def disconnect_device(self, device_id):
+        """다른 스레드에서 호출 가능."""
+        def _do():
+            for s in list(self.sessions):
+                if s.device["id"] == device_id:
+                    asyncio.ensure_future(s.ws.close(code=4001, message=b"revoked"))
+        if self.loop:
+            self.loop.call_soon_threadsafe(_do)
+
+
+class Session:
+    def __init__(self, hub: Hub, ws: web.WebSocketResponse, device):
+        self.hub = hub
+        self.ws = ws
+        self.device = device
+        self.input = hub.input
+        self.executor = ThreadPoolExecutor(1, thread_name_prefix="capture")
+        self.capturer = None
+        self.monitors = []
+        self.monitor = 0
+        self.quality = "medium"
+        self.fps = 15
+        self.rect = None
+        self.force = True
+        self.last_raw = None
+        self.last_sig = None
+        self.inflight = 0
+        self.ack = asyncio.Event()
+
+    # ---- 캡처 스레드 --------------------------------------------------
+    def _init_capture(self):
+        self.capturer = make_capturer()
+        self.monitors = self.capturer.monitors()
+        self.rect = self.monitors[0]
+        return self.monitors
+
+    def _frame(self):
+        mons = self.capturer.monitors()
+        if mons != self.monitors:
+            self.monitors = mons
+            self.force = True
+        idx = min(self.monitor, len(mons) - 1)
+        rect = mons[idx]
+        self.rect = rect
+        size, raw = self.capturer.grab(rect)
+        cx, cy = self.input.get_cursor_pos()
+        ncur = ((cx - rect["left"]) / rect["width"], (cy - rect["top"]) / rect["height"])
+        sig = (idx, ncur, self.quality)
+        if not self.force and sig == self.last_sig and raw == self.last_raw:
+            return None
+        self.force = False
+        self.last_sig, self.last_raw = sig, raw
+        jpeg, w, h = encode_frame(size, raw, self.quality, ncur)
+        info = {"type": "frame", "w": w, "h": h, "cx": ncur[0], "cy": ncur[1],
+                "monitor": idx, "bytes": len(jpeg)}
+        return jpeg, info
+
+    # ---- 스트림 -------------------------------------------------------
+    async def _stream(self):
+        loop = asyncio.get_running_loop()
+        while not self.ws.closed:
+            while self.inflight >= MAX_INFLIGHT:
+                self.ack.clear()
+                try:
+                    await asyncio.wait_for(self.ack.wait(), 3)
+                except asyncio.TimeoutError:
+                    self.inflight = 0
+            t0 = loop.time()
+            res = await loop.run_in_executor(self.executor, self._frame)
+            if res:
+                jpeg, info = res
+                await self.ws.send_str(json.dumps(info))
+                await self.ws.send_bytes(jpeg)
+                self.inflight += 1
+            await asyncio.sleep(max(0.01, 1 / self.fps - (loop.time() - t0)))
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
+        try:
+            monitors = await loop.run_in_executor(self.executor, self._init_capture)
+        except Exception as e:
+            log.exception("화면 캡처 초기화 실패")
+            await self.ws.send_json({"type": "error", "message": f"화면 캡처 실패: {e}"})
+            await self.ws.close()
+            return
+        await self.ws.send_json({
+            "type": "welcome",
+            "device": self.device["name"],
+            "host": socket.gethostname(),
+            "monitors": [{"index": i, "width": m["width"], "height": m["height"]}
+                         for i, m in enumerate(monitors)],
+        })
+        self.hub.sessions.add(self)
+        self.hub.notify()
+        log.info("연결됨: %s", self.device["name"])
+        stream = asyncio.ensure_future(self._stream())
+        try:
+            async for msg in self.ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        self.handle(json.loads(msg.data))
+                    except Exception:
+                        log.exception("메시지 처리 오류")
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            stream.cancel()
+            try:
+                await stream
+            except (asyncio.CancelledError, Exception):
+                pass
+            self.hub.sessions.discard(self)
+            self.executor.shutdown(wait=False)
+            self.hub.notify()
+            log.info("연결 끊김: %s", self.device["name"])
+
+    # ---- 입력 ---------------------------------------------------------
+    def _to_screen(self, nx, ny):
+        r = self.rect
+        x = r["left"] + _num(nx, 0, 0, 1) * (r["width"] - 1)
+        y = r["top"] + _num(ny, 0, 0, 1) * (r["height"] - 1)
+        return x, y
+
+    def _move_if(self, d):
+        if "x" in d and "y" in d:
+            self.input.move_abs(*self._to_screen(d["x"], d["y"]))
+
+    def handle(self, d):
+        t = d.get("type")
+        inp = self.input
+        if t == "ack":
+            self.inflight = max(0, self.inflight - 1)
+            self.ack.set()
+        elif t == "settings":
+            if "monitor" in d:
+                self.monitor = int(_num(d["monitor"], 0, 0, 16))
+            if d.get("quality") in QUALITY:
+                self.quality = d["quality"]
+            if "fps" in d:
+                self.fps = _num(d["fps"], 15, 2, 30)
+            self.force = True
+        elif t == "refresh":
+            self.force = True
+        elif t == "mouse_move":
+            self._move_if(d)
+        elif t == "mouse_rel":
+            r = self.rect
+            cx, cy = inp.get_cursor_pos()
+            x = cx + _num(d.get("dx"), 0, -1, 1) * r["width"]
+            y = cy + _num(d.get("dy"), 0, -1, 1) * r["height"]
+            x = min(max(x, r["left"]), r["left"] + r["width"] - 1)
+            y = min(max(y, r["top"]), r["top"] + r["height"] - 1)
+            inp.move_abs(x, y)
+        elif t == "button":
+            self._move_if(d)
+            inp.button(str(d.get("button", "left")), bool(d.get("down")))
+        elif t == "click":
+            self._move_if(d)
+            inp.click(str(d.get("button", "left")), int(_num(d.get("count"), 1, 1, 3)))
+        elif t == "scroll":
+            self._move_if(d)
+            inp.scroll(_num(d.get("dy"), 0, -20, 20), _num(d.get("dx"), 0, -20, 20))
+        elif t == "key":
+            down = d.get("down")
+            inp.key(str(d.get("key", "")), None if down is None else bool(down))
+        elif t == "combo":
+            keys = [str(k) for k in d.get("keys", [])][:6]
+            inp.combo(keys)
+        elif t == "text":
+            inp.text(str(d.get("text", ""))[:2000])
+
+
+# ---- 핸들러 -------------------------------------------------------------
+async def ws_handler(request):
+    hub: Hub = request.app["hub"]
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
+    await ws.prepare(request)
+    try:
+        msg = await asyncio.wait_for(ws.receive(), 15)
+        data = json.loads(msg.data) if msg.type == WSMsgType.TEXT else {}
+    except (asyncio.TimeoutError, ValueError):
+        await ws.close()
+        return ws
+
+    device = None
+    if data.get("type") == "pair":
+        device, token_or_err = hub.auth.pair(str(data.get("code", "")), str(data.get("name", "")))
+        if not device:
+            await asyncio.sleep(1)  # 무차별 대입 지연
+            await ws.send_json({"type": "auth_fail", "reason": "bad_code", "message": token_or_err})
+            await ws.close()
+            return ws
+        await ws.send_json({"type": "paired", "token": token_or_err, "device_id": device["id"]})
+        log.info("새 기기 페어링: %s", device["name"])
+    elif data.get("type") == "hello":
+        device = hub.auth.verify(data.get("token"))
+        if not device:
+            await asyncio.sleep(0.5)
+            await ws.send_json({"type": "auth_fail", "reason": "unknown_device",
+                                "message": "이 폰은 PC에 등록되어 있지 않아요. 다시 페어링해주세요."})
+            await ws.close()
+            return ws
+    else:
+        await ws.close()
+        return ws
+
+    await Session(hub, ws, device).run()
+    return ws
+
+
+def _check_admin(request):
+    hub: Hub = request.app["hub"]
+    if request.remote not in ("127.0.0.1", "::1"):
+        raise web.HTTPForbidden(text="PC에서만 열 수 있어요")
+    key = request.query.get("k") or request.headers.get("X-Admin-Key", "")
+    if not secrets.compare_digest(key, hub.admin_key):
+        raise web.HTTPForbidden(text="잘못된 키")
+    return hub
+
+
+def _admin_state(hub: Hub):
+    code, remaining = hub.auth.pairing_status()
+    return {
+        "pairing_code": code,
+        "pairing_remaining": remaining,
+        "devices": hub.auth.devices(),
+        "connected": [{"id": s.device["id"], "name": s.device["name"]} for s in hub.sessions],
+        "urls": [f"http://{a}:{hub.port}" for a in local_addresses()],
+        "now": int(time.time()),
+    }
+
+
+async def admin_page(request):
+    _check_admin(request)
+    return web.FileResponse(ADMIN_HTML, headers={"Cache-Control": "no-store"})
+
+
+async def admin_state(request):
+    return web.json_response(_admin_state(_check_admin(request)))
+
+
+async def admin_action(request):
+    hub = _check_admin(request)
+    body = await request.json()
+    action = body.get("action")
+    if action == "pair":
+        hub.auth.start_pairing()
+    elif action == "stop_pair":
+        hub.auth.stop_pairing()
+    elif action == "revoke":
+        if hub.auth.revoke(str(body.get("id"))):
+            hub.disconnect_device(str(body.get("id")))
+    return web.json_response(_admin_state(hub))
+
+
+async def index(request):
+    return web.FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@web.middleware
+async def no_cache(request, handler):
+    resp = await handler(request)
+    if request.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+def make_app(hub: Hub):
+    app = web.Application(middlewares=[no_cache])
+    app["hub"] = hub
+    app.router.add_get("/", index)
+    app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/admin", admin_page)
+    app.router.add_get("/admin/api/state", admin_state)
+    app.router.add_post("/admin/api/action", admin_action)
+    app.router.add_static("/static/", WEB_DIR)
+    return app
+
+
+async def serve(hub: Hub, host="0.0.0.0", stop_event: asyncio.Event | None = None):
+    hub.loop = asyncio.get_running_loop()
+    runner = web.AppRunner(make_app(hub))
+    await runner.setup()
+    site = web.TCPSite(runner, host, hub.port)
+    await site.start()
+    log.info("서버 시작: 포트 %s  /  폰에서 접속: %s", hub.port,
+             ", ".join(f"http://{a}:{hub.port}" for a in local_addresses()) or "(IP 확인 불가)")
+    try:
+        await (stop_event or asyncio.Event()).wait()
+    finally:
+        await runner.cleanup()

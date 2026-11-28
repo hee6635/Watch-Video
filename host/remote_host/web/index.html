@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0f1216">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Watch-Video</title>
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<!-- 페어링 화면 -->
+<section id="pair-screen" class="screen" hidden>
+  <div class="pair-card">
+    <h1>내 PC 연결하기</h1>
+    <p class="muted">PC 트레이 아이콘 → <b>새 폰 연결</b>을 누르면 나오는 6자리 코드를 입력하세요. 한 번만 하면 다음부터는 자동으로 연결돼요.</p>
+    <form id="pair-form" autocomplete="off">
+      <label>페어링 코드
+        <input id="pair-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required>
+      </label>
+      <label>이 폰 이름
+        <input id="pair-name" maxlength="40" placeholder="내 갤럭시">
+      </label>
+      <button type="submit" class="primary">연결</button>
+      <p id="pair-error" class="error" role="alert"></p>
+    </form>
+  </div>
+</section>
+
+<!-- 원격 화면 -->
+<section id="main-screen" class="screen" hidden>
+  <div id="stage">
+    <canvas id="screen" width="16" height="9"></canvas>
+    <div id="status" class="status">연결 중…</div>
+    <div id="stats" class="stats"></div>
+  </div>
+
+  <div id="panel-keys" class="panel" hidden>
+    <div class="row mods">
+      <button data-mod="ctrl">Ctrl</button><button data-mod="alt">Alt</button>
+      <button data-mod="shift">Shift</button><button data-mod="win">Win</button>
+    </div>
+    <div class="grid">
+      <button data-key="esc">Esc</button><button data-key="tab">Tab</button>
+      <button data-key="hangul">한/영</button><button data-key="win">⊞</button>
+      <button data-key="up">↑</button><button data-key="backspace">⌫</button>
+      <button data-key="delete">Del</button><button data-key="enter">⏎</button>
+      <button data-key="left">←</button><button data-key="down">↓</button>
+      <button data-key="right">→</button><button data-key="home">Home</button>
+      <button data-key="end">End</button><button data-key="pageup">PgUp</button>
+      <button data-key="pagedown">PgDn</button><button data-key="f5">F5</button>
+    </div>
+    <div class="grid">
+      <button data-combo="ctrl+c">복사</button><button data-combo="ctrl+v">붙여넣기</button>
+      <button data-combo="ctrl+z">실행취소</button><button data-combo="ctrl+a">전체선택</button>
+      <button data-combo="alt+tab">창 전환</button><button data-combo="win+d">바탕화면</button>
+      <button data-combo="alt+f4">창 닫기</button><button data-combo="ctrl+shift+esc">작업관리자</button>
+    </div>
+    <div class="row">
+      <button data-click="left">좌클릭</button><button data-click="right">우클릭</button>
+      <button data-click="middle">휠클릭</button>
+      <button data-key="volumedown">🔉</button><button data-key="volumeup">🔊</button>
+      <button data-key="mediaplay">⏯</button>
+    </div>
+  </div>
+
+  <div id="panel-text" class="panel" hidden>
+    <form id="text-form" class="row" autocomplete="off">
+      <input id="text-input" placeholder="PC로 보낼 글자 (한글 OK)" enterkeyhint="send">
+      <button type="submit" class="primary">보내기</button>
+    </form>
+    <div class="row">
+      <button data-key="backspace">⌫</button><button data-key="space">Space</button>
+      <button data-key="enter">⏎ Enter</button><button data-key="tab">Tab</button>
+    </div>
+    <p class="hint">입력창이 비어있을 때 키보드의 Enter를 누르면 PC에 Enter가 가요.</p>
+  </div>
+
+  <div id="panel-settings" class="panel" hidden>
+    <label class="field">모니터 <select id="set-monitor"></select></label>
+    <label class="field">화질
+      <select id="set-quality">
+        <option value="low">낮음 (데이터 절약)</option>
+        <option value="medium">보통</option>
+        <option value="high">높음</option>
+        <option value="max">원본</option>
+      </select>
+    </label>
+    <label class="field">프레임
+      <select id="set-fps">
+        <option value="10">10 fps</option><option value="15">15 fps</option>
+        <option value="24">24 fps</option><option value="30">30 fps</option>
+      </select>
+    </label>
+    <label class="field">마우스 속도 <input id="set-sens" type="range" min="0.5" max="3" step="0.1"></label>
+    <div class="row">
+      <button id="btn-fullscreen">전체 화면</button>
+      <button id="btn-zoom-reset">확대 초기화</button>
+    </div>
+    <div class="help">
+      <b>터치패드 모드</b>: 한 손가락으로 커서 이동 · 탭=클릭 · 탭 후 바로 누른 채 끌기=드래그 · 두 손가락 탭=우클릭 · 두 손가락 위아래=스크롤 · 벌리기=확대<br>
+      <b>직접 터치 모드</b>: 누른 곳을 클릭 · 길게 누르기=우클릭 · 끌기=드래그 · 두 손가락 위아래=스크롤 · 벌리기=확대
+    </div>
+    <div class="row">
+      <button id="btn-forget" class="danger">이 폰 등록 해제</button>
+    </div>
+  </div>
+
+  <nav id="toolbar">
+    <button id="btn-mode" title="조작 모드"></button>
+    <button data-panel="panel-text">⌨ 입력</button>
+    <button data-panel="panel-keys">⌘ 단축키</button>
+    <button data-panel="panel-settings">⚙</button>
+    <button id="btn-hide" title="도구모음 숨기기">⌄</button>
+  </nav>
+  <button id="btn-show" hidden title="도구모음 보이기">⌃</button>
+</section>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

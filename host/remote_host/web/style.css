@@ -1,0 +1,75 @@
+:root {
+  --bg: #0f1216;
+  --surface: #1a1f26;
+  --surface-2: #242b34;
+  --fg: #e9ecf0;
+  --muted: #9aa4b1;
+  --line: #2e3640;
+  --accent: #4f7dff;
+  --accent-fg: #fff;
+  --danger: #ff6b6b;
+  --on: #f0a020;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+  font: 15px/1.45 system-ui, -apple-system, "Noto Sans KR", sans-serif; overscroll-behavior: none; }
+[hidden] { display: none !important; }
+button, input, select { font: inherit; color: inherit; }
+button { background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 8px; min-height: 42px; touch-action: manipulation; }
+button:active { filter: brightness(1.3); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+button.danger { color: var(--danger); }
+button.on { background: var(--on); border-color: var(--on); color: #111; }
+input, select { background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 12px; min-height: 42px; width: 100%; }
+.muted { color: var(--muted); }
+.error { color: var(--danger); min-height: 1.4em; margin: 0; }
+
+.screen { position: fixed; inset: 0; display: flex; flex-direction: column; }
+
+/* 페어링 */
+#pair-screen { align-items: center; justify-content: center; padding: 16px; overflow: auto; }
+.pair-card { width: 100%; max-width: 380px; background: var(--surface); border: 1px solid var(--line);
+  border-radius: 16px; padding: 22px 20px; }
+.pair-card h1 { margin: 0 0 8px; font-size: 22px; }
+.pair-card form { display: flex; flex-direction: column; gap: 14px; margin-top: 16px; }
+.pair-card label { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 14px; }
+#pair-code { font: 700 28px/1 ui-monospace, monospace; letter-spacing: 10px; text-align: center; color: var(--fg); }
+
+/* 원격 화면 */
+#stage { position: relative; flex: 1; overflow: hidden; touch-action: none; background: #000;
+  user-select: none; -webkit-user-select: none; }
+#screen { position: absolute; left: 0; top: 0; transform-origin: 0 0; image-rendering: auto; }
+.status { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  background: rgba(20, 24, 30, .88); padding: 12px 18px; border-radius: 12px; pointer-events: none;
+  text-align: center; max-width: calc(100% - 32px); }
+.stats { position: absolute; right: 6px; top: 6px; font: 11px ui-monospace, monospace; color: #fff;
+  background: rgba(0, 0, 0, .45); padding: 2px 6px; border-radius: 6px; pointer-events: none; }
+.stats:empty { display: none; }
+
+#toolbar { display: flex; gap: 6px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  background: var(--surface); border-top: 1px solid var(--line); }
+#toolbar button { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+#toolbar #btn-hide { flex: 0 0 44px; }
+#btn-show { position: fixed; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); width: 44px; height: 44px;
+  padding: 0; border-radius: 22px; background: rgba(30, 36, 44, .75); z-index: 5; }
+
+.panel { background: var(--surface); border-top: 1px solid var(--line); padding: 10px 8px;
+  display: flex; flex-direction: column; gap: 8px; max-height: 50vh; overflow-y: auto; }
+.panel .row { display: flex; gap: 6px; }
+.panel .row > * { flex: 1; min-width: 0; }
+.panel .row button { white-space: nowrap; font-size: 14px; padding-left: 4px; padding-right: 4px; }
+.panel .row input { flex: 3; }
+.panel .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.panel .grid button { font-size: 14px; padding: 8px 4px; }
+.field { display: grid; grid-template-columns: 90px 1fr; align-items: center; gap: 8px; color: var(--muted); }
+.field input[type=range] { padding: 0; border: 0; background: none; }
+.hint, .help { color: var(--muted); font-size: 13px; margin: 0; }
+
+@media (orientation: landscape) and (max-height: 500px) {
+  .panel { max-height: 60vh; }
+  .panel .grid { grid-template-columns: repeat(8, 1fr); }
+  #toolbar { padding-top: 4px; padding-bottom: calc(4px + env(safe-area-inset-bottom)); }
+  #toolbar button, button { min-height: 36px; padding: 6px; }
+}
