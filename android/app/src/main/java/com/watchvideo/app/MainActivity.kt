@@ -28,6 +28,7 @@ import com.watchvideo.app.relay.RELAY_PORT
 import com.watchvideo.app.relay.RelayClient
 import com.watchvideo.app.relay.RelayHost
 import com.watchvideo.app.relay.Tls
+import com.watchvideo.app.relay.Upnp
 
 class MainActivity : Activity() {
 
@@ -288,7 +289,31 @@ class MainActivity : Activity() {
         if (core != null) {
             val hosts = core.hostList()
             c.addView(statusRow("대기 중인 기기", if (hosts.isEmpty()) "없음" else hosts.joinToString(", ") { it.name }, if (hosts.isEmpty()) MUTED else OK))
-            c.addView(label("이 폰 내부 주소 (공유기 포트포워딩 대상)"))
+            // ---- 공유기 자동 설정 결과
+            c.addView(label("밖에서 접속할 주소"))
+            when (val u = RelayService.upnp) {
+                null -> c.addView(text(if (RelayService.upnpBusy) "공유기 자동 설정 중…" else "확인 중…", MUTED))
+                is Upnp.Result.Ok -> if (u.publicReachable && u.externalIp != null) {
+                    c.addView(TextView(this).apply {
+                        text = u.externalIp; setTextColor(OK); textSize = 26f
+                        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD); setTextIsSelectable(true); layoutParams = lp(4)
+                    })
+                    c.addView(text("✓ 공유기 포트가 자동으로 열렸어요. 밖에서 쓸 기기에 이 주소를 입력하세요.\n" +
+                        "(집 인터넷 주소는 가끔 바뀔 수 있어요. 바뀌면 여기에 새 주소가 표시돼요)", MUTED))
+                } else {
+                    c.addView(text("공유기 포트는 열었지만, 집 공유기 바깥 주소(${u.externalIp ?: "알 수 없음"})가 인터넷 공인 주소가 아니에요.\n" +
+                        "통신사 모뎀/공유기 아래에 공유기가 한 번 더 있거나(이중 공유기), 통신사가 주소를 공유하는 경우예요. " +
+                        "윗단 모뎀을 브리지 모드로 바꾸거나 그 공유기에서도 포트포워딩이 필요해요.", WARN))
+                }
+                is Upnp.Result.Failed -> c.addView(text(u.reason, WARN))
+            }
+            if (RelayService.upnp !is Upnp.Result.Ok || (RelayService.upnp as Upnp.Result.Ok).publicReachable.not()) {
+                c.addView(button(if (RelayService.upnpBusy) "설정 중…" else "공유기 자동 설정 다시 시도", FIELD).apply {
+                    isEnabled = !RelayService.upnpBusy
+                    setOnClickListener { rs.retryUpnp() }
+                })
+            }
+            c.addView(label("이 폰 내부 주소 (직접 포트포워딩할 때만 필요)"))
             c.addView(TextView(this).apply {
                 text = NetUtil.localAddresses().firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") }?.let { "$it : $RELAY_PORT" }
                     ?: "와이파이에 연결해주세요"
@@ -331,10 +356,8 @@ class MainActivity : Activity() {
             })
         }
         c.addView(text(
-            "1) 공유기 설정에서 이 폰 주소를 고정하고, 외부 포트 $RELAY_PORT → 위 내부 주소 $RELAY_PORT (TCP) 로 포트포워딩\n" +
-                "2) 공유기 DDNS(예: 내이름.iptime.org) 설정\n" +
-                "3) 다른 기기(PC 관리 페이지, 폰 앱 '집 밖에서 연결')에서 DDNS 주소와 등록 코드 입력\n" +
-                "재부팅해도 자동으로 다시 켜져요.", MUTED))
+            "다른 기기(PC 관리 페이지, 폰 앱 '집 밖에서 연결')에서 위 '밖에서 접속할 주소'와 등록 코드를 입력하세요.\n" +
+                "재부팅해도 자동으로 다시 켜지고, 공유기 설정도 다시 해요.", MUTED))
         c.addView(button("중계 서버 중지", FIELD).apply {
             setTextColor(DANGER)
             setOnClickListener { confirm("중계 서버를 끌까요? 밖에서 접속할 수 없게 돼요.") { RelayService.stop(this@MainActivity); ticker.postDelayed({ render() }, 500) } }

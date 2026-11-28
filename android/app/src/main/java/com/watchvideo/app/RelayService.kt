@@ -19,6 +19,7 @@ import com.watchvideo.app.relay.AssetSource
 import com.watchvideo.app.relay.RELAY_PORT
 import com.watchvideo.app.relay.RelayCore
 import com.watchvideo.app.relay.Tls
+import com.watchvideo.app.relay.Upnp
 import com.watchvideo.app.relay.ViewerProxy
 import java.io.File
 
@@ -34,6 +35,9 @@ class RelayService : Service() {
 
         @Volatile var instance: RelayService? = null; private set
         @Volatile var error: String? = null; private set
+        /** 공유기 자동 설정(UPnP) 결과 */
+        @Volatile var upnp: Upnp.Result? = null; private set
+        @Volatile var upnpBusy = false; private set
         var statusListener: (() -> Unit)? = null
 
         fun notifyStatus() {
@@ -86,6 +90,7 @@ class RelayService : Service() {
                 c.start(0, true)
                 core = c
                 error = null
+                scheduleUpnp(0)
             } catch (e: Exception) {
                 error = "중계 서버를 시작하지 못했어요: ${e.message}"
             }
@@ -96,8 +101,40 @@ class RelayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
+    private val upnpHandler by lazy {
+        val t = android.os.HandlerThread("upnp").also { it.start() }
+        Handler(t.looper)
+    }
+
+    /** 공유기에 포트 열기를 요청 (30분마다 갱신 — 공유기 재시작, 이 폰 주소 변경에도 다시 열림) */
+    private fun scheduleUpnp(delayMs: Long) {
+        upnpHandler.removeCallbacksAndMessages(null)
+        upnpHandler.postDelayed({
+            if (instance !== this) return@postDelayed
+            upnpBusy = true
+            notifyStatus()
+            val lock = applicationContext.getSystemService(WifiManager::class.java)
+                .createMulticastLock("WatchVideo:upnp").apply { setReferenceCounted(false); acquire() }
+            upnp = try {
+                Upnp.openPort(RELAY_PORT, "Watch-Video relay")
+            } catch (e: Exception) {
+                Upnp.Result.Failed("공유기 자동 설정 중 오류: ${e.message}")
+            } finally {
+                runCatching { lock.release() }
+            }
+            upnpBusy = false
+            notifyStatus()
+            updateNotification()
+            scheduleUpnp(30 * 60_000L)
+        }, delayMs)
+    }
+
+    fun retryUpnp() = scheduleUpnp(0)
+
     override fun onDestroy() {
         instance = null
+        upnpHandler.removeCallbacksAndMessages(null)
+        upnpHandler.looper.quitSafely()
         runCatching { core?.stop() }
         core = null
         runCatching { wake?.release() }
@@ -132,7 +169,8 @@ class RelayService : Service() {
         val text = when {
             error != null -> error!!
             c == null -> "시작하는 중…"
-            else -> "대기 중인 기기 ${c.hostList().size}대 · 연결 ${c.connectionCount()}개"
+            else -> "대기 중인 기기 ${c.hostList().size}대 · 연결 ${c.connectionCount()}개" +
+                ((upnp as? Upnp.Result.Ok)?.externalIp?.let { " · 밖에서: $it" } ?: "")
         }
         getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
     }
