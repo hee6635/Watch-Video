@@ -473,6 +473,46 @@ $$('[data-click]').forEach((b) => b.addEventListener('click', () => {
   } else send({ type: 'click', button });
 }));
 
+// 단축키 직접 입력: Ctrl/Shift 등을 켠 상태에서 글자를 치면 바로 조합키로 보냄 (한글 자판이어도 같은 자리 키로)
+const HANGUL_QWERTY = { 'ㅂ': 'q', 'ㅈ': 'w', 'ㄷ': 'e', 'ㄱ': 'r', 'ㅅ': 't', 'ㅛ': 'y', 'ㅕ': 'u', 'ㅑ': 'i', 'ㅐ': 'o', 'ㅔ': 'p',
+  'ㅁ': 'a', 'ㄴ': 's', 'ㅇ': 'd', 'ㄹ': 'f', 'ㅎ': 'g', 'ㅗ': 'h', 'ㅓ': 'j', 'ㅏ': 'k', 'ㅣ': 'l',
+  'ㅋ': 'z', 'ㅌ': 'x', 'ㅊ': 'c', 'ㅍ': 'v', 'ㅠ': 'b', 'ㅜ': 'n', 'ㅡ': 'm',
+  'ㅃ': 'q', 'ㅉ': 'w', 'ㄸ': 'e', 'ㄲ': 'r', 'ㅆ': 't', 'ㅒ': 'o', 'ㅖ': 'p' };
+const KEY_ALIAS = { control: 'ctrl', ctl: 'ctrl', '컨트롤': 'ctrl', '쉬프트': 'shift', '시프트': 'shift', '알트': 'alt',
+  windows: 'win', window: 'win', cmd: 'win', super: 'win', '윈도우': 'win', escape: 'esc', return: 'enter', del: 'delete',
+  bksp: 'backspace', pgup: 'pageup', pgdn: 'pagedown', ins: 'insert', ' ': 'space', '한영': 'hangul' };
+const MOD_NAMES = new Set(['ctrl', 'alt', 'shift', 'win']);
+function keyName(t) {
+  const raw = t.toLowerCase();
+  if (raw === ' ') return 'space';
+  const k = raw.trim();
+  if (!k) return null;
+  return HANGUL_QWERTY[k] || KEY_ALIAS[k] || k;
+}
+function sendCombo(keys) {
+  const main = keys.filter((k) => !MOD_NAMES.has(k));
+  if (!main.length) return false;
+  send({ type: 'combo', keys });
+  return true;
+}
+const comboInput = $('#combo-input');
+comboInput.addEventListener('input', () => {
+  if (!mods.size || !comboInput.value || comboInput.value.includes('+')) return;
+  const k = keyName(comboInput.value.slice(-1));
+  if (k && sendCombo([...mods, k])) {
+    vibrate(15);
+    clearMods();
+    comboInput.value = '';
+  }
+});
+$('#combo-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const parts = comboInput.value.split('+').map(keyName).filter(Boolean);
+  if (!parts.length) return;
+  const keys = [...new Set([...mods, ...parts])];
+  if (sendCombo(keys)) { clearMods(); comboInput.value = ''; vibrate(15); }
+});
+
 // 글자 입력
 $('#text-form').addEventListener('submit', (e) => {
   e.preventDefault();

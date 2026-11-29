@@ -20,6 +20,9 @@ VK = {
 VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
 VK.update({chr(c): c - 32 for c in range(ord("a"), ord("z") + 1)})
 VK.update({str(d): 0x30 + d for d in range(10)})
+# 기호 키 (미국식 배열 기준 자리): Ctrl+/ 같은 단축키용
+VK.update({";": 0xBA, "=": 0xBB, ",": 0xBC, "-": 0xBD, ".": 0xBE, "/": 0xBF, "`": 0xC0,
+           "[": 0xDB, "\\": 0xDC, "]": 0xDD, "'": 0xDE})
 
 EXTENDED = {"insert", "delete", "home", "end", "pageup", "pagedown", "left", "up",
             "right", "down", "win", "menu", "printscreen"}
