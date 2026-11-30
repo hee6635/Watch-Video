@@ -15,7 +15,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import phone_relay
+from . import input_control, phone_relay
 from .capture import QUALITY, diff_box, encode_frame, make_capturer
 
 log = logging.getLogger(__name__)
@@ -204,6 +204,7 @@ class Session:
                          for i, m in enumerate(monitors)],
         })
         self.hub.sessions.add(self)
+        input_control.keep_awake(display=True)   # 보는 동안 화면이 꺼지지 않게
         self.hub.notify()
         log.info("연결됨: %s", self.device["name"])
         stream = asyncio.ensure_future(self._stream())
@@ -223,6 +224,7 @@ class Session:
             except (asyncio.CancelledError, Exception):
                 pass
             self.hub.sessions.discard(self)
+            input_control.keep_awake(display=bool(self.hub.sessions))
             self.executor.shutdown(wait=False)
             self.hub.notify()
             log.info("연결 끊김: %s", self.device["name"])
@@ -433,6 +435,7 @@ async def serve(hub: Hub, host="0.0.0.0", stop_event: asyncio.Event | None = Non
     await runner.setup()
     site = web.TCPSite(runner, host, hub.port)
     await site.start()
+    input_control.keep_awake()   # 서버 스레드에서도 절전 방지
     if on_started:
         on_started()
     log.info("서버 시작: 포트 %s  /  폰에서 접속: %s", hub.port,

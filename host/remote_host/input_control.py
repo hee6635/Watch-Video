@@ -210,9 +210,23 @@ if sys.platform == "win32":
                 user32.SetProcessDPIAware()
             except Exception:
                 pass
+
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
+
+    def keep_awake(display=False):
+        """이 스레드가 살아있는 동안 PC가 절전/최대 절전으로 들어가지 않게 함.
+        display=True 면 화면도 꺼지지 않게 (폰으로 보고 있을 때)"""
+        flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | (ES_DISPLAY_REQUIRED if display else 0)
+        try:
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        except Exception:
+            pass
 else:
     def make_input():
         return FakeInput()
 
     def set_dpi_aware():
+        pass
+
+    def keep_awake(display=False):
         pass

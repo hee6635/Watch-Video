@@ -54,6 +54,7 @@ def main(argv=None):
         os.environ["WATCHVIDEO_FAKE"] = "1"
     setup_logging(args.verbose)
     input_control.set_dpi_aware()
+    input_control.keep_awake()   # 프로그램이 켜져 있는 동안 PC가 잠들지 않게 (원격 접속 대기)
 
     config = Config()
     if args.port:
