@@ -54,7 +54,6 @@ def main(argv=None):
         os.environ["WATCHVIDEO_FAKE"] = "1"
     setup_logging(args.verbose)
     input_control.set_dpi_aware()
-    input_control.keep_awake()   # 프로그램이 켜져 있는 동안 PC가 잠들지 않게 (원격 접속 대기)
 
     config = Config()
     if args.port:
@@ -72,6 +71,9 @@ def main(argv=None):
     if running is False:
         alert(f"포트 {hub.port}를 다른 프로그램이 쓰고 있어서 시작할 수 없어요.")
         return
+
+    from .power import PowerKeeper
+    hub.power = PowerKeeper(hub)   # 절전 방지 (켜져 있는 동안 원격 접속 대기)
 
     if args.pair or not config.data["devices"]:
         code = auth.start_pairing()

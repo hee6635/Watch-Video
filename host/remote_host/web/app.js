@@ -112,6 +112,9 @@ function onJson(m) {
     case 'cursor':
       onServerCursor(m);
       break;
+    case 'power':
+      renderPower(m);
+      break;
   }
 }
 
@@ -552,6 +555,25 @@ $('#btn-fullscreen').addEventListener('click', () => {
 $('#btn-forget').addEventListener('click', () => {
   if (!confirm('이 폰의 등록 정보를 지울까요? 다시 쓰려면 페어링해야 해요.\n(PC 관리 페이지에서도 해제해주세요)')) return;
   disconnect(); lsDel(TOKEN_KEY); showPair();
+});
+
+// PC 전원 설정 (PC에 저장됨)
+function renderPower(p) {
+  $('#power-box').hidden = p.supported === false;
+  $('#pw-awake').checked = !!p.stay_awake;
+  $('#pw-display').checked = !!p.display_on;
+  $('#pw-nudge').value = String(p.nudge_min || 0);
+}
+function pushPower() {
+  send({ type: 'power_set', stay_awake: $('#pw-awake').checked, display_on: $('#pw-display').checked,
+         nudge_min: +$('#pw-nudge').value });
+}
+['#pw-awake', '#pw-display', '#pw-nudge'].forEach((s) => $(s).addEventListener('change', pushPower));
+$('#pw-now').addEventListener('click', () => {
+  send({ type: 'power_nudge' });
+  vibrate(20);
+  $('#pw-now').textContent = '깨웠어요 ✓';
+  setTimeout(() => { $('#pw-now').textContent = '지금 PC 깨우기'; }, 1500);
 });
 
 // 화면 꺼짐 방지

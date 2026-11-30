@@ -105,6 +105,19 @@
       <button id="btn-fullscreen">전체 화면</button>
       <button id="btn-zoom-reset">확대 초기화</button>
     </div>
+    <div id="power-box" class="power" hidden>
+      <div class="power-title">PC 전원 <span class="muted">· PC에 저장돼서 폰을 닫아도 계속 적용</span></div>
+      <label class="check"><input type="checkbox" id="pw-awake"> PC 잠들지 않게 (절전·최대 절전 막기)</label>
+      <label class="check"><input type="checkbox" id="pw-display"> PC 화면 항상 켜두기</label>
+      <label class="field">주기적으로 깨우기
+        <select id="pw-nudge">
+          <option value="0">끔</option><option value="5">5분마다</option><option value="10">10분마다</option>
+          <option value="30">30분마다</option><option value="60">1시간마다</option>
+        </select>
+      </label>
+      <p class="hint">PC를 안 쓰고 있을 때 그 간격마다 눈에 안 보이게 깨워서 잠금 화면·화면 보호기·절전이 안 걸려요.</p>
+      <button id="pw-now">지금 PC 깨우기</button>
+    </div>
     <div class="help">
       <b>터치패드 모드</b>: 한 손가락으로 커서 이동 · 탭=클릭 · 탭 후 바로 누른 채 끌기=드래그 · 두 손가락 탭=우클릭 · 두 손가락 위아래=스크롤 · 벌리기=확대<br>
       <b>직접 터치 모드</b>: 누른 곳을 클릭 · 길게 누르기=우클릭 · 끌기=드래그 · 두 손가락 위아래=스크롤 · 벌리기=확대

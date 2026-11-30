@@ -213,14 +213,28 @@ if sys.platform == "win32":
 
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
 
-    def keep_awake(display=False):
-        """이 스레드가 살아있는 동안 PC가 절전/최대 절전으로 들어가지 않게 함.
-        display=True 면 화면도 꺼지지 않게 (폰으로 보고 있을 때)"""
-        flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | (ES_DISPLAY_REQUIRED if display else 0)
-        try:
-            ctypes.windll.kernel32.SetThreadExecutionState(flags)
-        except Exception:
-            pass
+    POWER_SUPPORTED = True
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetTickCount.restype = wintypes.DWORD
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+    def set_awake(system=True, display=False):
+        """이 스레드가 요청하는 동안 PC가 절전/최대 절전(system), 화면 끄기(display)로 들어가지 않게 함"""
+        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if system else 0) | (ES_DISPLAY_REQUIRED if display else 0)
+        kernel32.SetThreadExecutionState(flags)
+
+    def idle_seconds():
+        li = LASTINPUTINFO()
+        li.cbSize = ctypes.sizeof(li)
+        if not user32.GetLastInputInfo(ctypes.byref(li)):
+            return 0.0
+        return ((kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
+
+    def nudge():
+        """눈에 안 보이게 마우스를 1px 움직였다 되돌림 → 사용 중으로 인식 (잠금·화면보호기·절전 방지)"""
+        _send(_mouse(MOVE, 1, 0), _mouse(MOVE, -1, 0))
 else:
     def make_input():
         return FakeInput()
@@ -228,5 +242,13 @@ else:
     def set_dpi_aware():
         pass
 
-    def keep_awake(display=False):
+    POWER_SUPPORTED = False
+
+    def set_awake(system=True, display=False):
         pass
+
+    def idle_seconds():
+        return 0.0
+
+    def nudge():
+        log.debug("nudge")

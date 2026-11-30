@@ -15,7 +15,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import input_control, phone_relay
+from . import phone_relay
 from .capture import QUALITY, diff_box, encode_frame, make_capturer
 
 log = logging.getLogger(__name__)
@@ -77,6 +77,7 @@ class Hub:
         self.phones = {}          # device_id -> PhoneLink (폰 → PC 화면 공유)
         self.phone_viewers = set()
         self.relay = None          # RelayLink (집 밖 연결용 중계 서버)
+        self.power = None          # PowerKeeper (절전 방지/깨우기)
         self.loop: asyncio.AbstractEventLoop | None = None
         self.listeners = []
 
@@ -204,7 +205,9 @@ class Session:
                          for i, m in enumerate(monitors)],
         })
         self.hub.sessions.add(self)
-        input_control.keep_awake(display=True)   # 보는 동안 화면이 꺼지지 않게
+        if self.hub.power:
+            self.hub.power.refresh()   # 보는 동안 화면이 꺼지지 않게
+            await self.ws.send_json(self.hub.power.state())
         self.hub.notify()
         log.info("연결됨: %s", self.device["name"])
         stream = asyncio.ensure_future(self._stream())
@@ -224,7 +227,8 @@ class Session:
             except (asyncio.CancelledError, Exception):
                 pass
             self.hub.sessions.discard(self)
-            input_control.keep_awake(display=bool(self.hub.sessions))
+            if self.hub.power:
+                self.hub.power.refresh()
             self.executor.shutdown(wait=False)
             self.hub.notify()
             log.info("연결 끊김: %s", self.device["name"])
@@ -293,6 +297,13 @@ class Session:
             inp.combo(keys)
         elif t == "text":
             inp.text(str(d.get("text", ""))[:2000])
+        elif t == "power_set" and self.hub.power:
+            self.hub.power.update(d)
+            state = json.dumps(self.hub.power.state())
+            for s in list(self.hub.sessions):   # 다른 폰에도 바뀐 설정 표시
+                asyncio.ensure_future(s.ws.send_str(state))
+        elif t == "power_nudge" and self.hub.power:
+            self.hub.power.nudge_now()
 
 
 # ---- 핸들러 -------------------------------------------------------------
@@ -435,7 +446,6 @@ async def serve(hub: Hub, host="0.0.0.0", stop_event: asyncio.Event | None = Non
     await runner.setup()
     site = web.TCPSite(runner, host, hub.port)
     await site.start()
-    input_control.keep_awake()   # 서버 스레드에서도 절전 방지
     if on_started:
         on_started()
     log.info("서버 시작: 포트 %s  /  폰에서 접속: %s", hub.port,
