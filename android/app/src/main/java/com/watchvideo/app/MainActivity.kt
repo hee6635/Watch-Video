@@ -42,12 +42,15 @@ class MainActivity : Activity() {
         private const val FG = 0xFFE9ECF0.toInt()
         private const val MUTED = 0xFF9AA4B1.toInt()
         private const val ACCENT = 0xFF4F7DFF.toInt()
+        private const val GREEN = 0xFF2E9E5B.toInt()
         private const val OK = 0xFF4CC477.toInt()
         private const val WARN = 0xFFF0A020.toInt()
         private const val DANGER = 0xFFFF6B6B.toInt()
     }
 
-    private enum class Page { HOME, ADD_PC, ADD_PHONE, ADD_RELAY }
+    private enum class Page { HOME, ADD_PC, ADD_PHONE, ADD_RELAY, EDIT_SHORTCUT }
+
+    private var editingShortcut: String? = null
 
     private var relayHosts: List<RelayHost>? = null
     private var relayHostsError: String? = null
@@ -108,6 +111,7 @@ class MainActivity : Activity() {
             Page.ADD_PC -> renderAdd(pc = true)
             Page.ADD_PHONE -> renderAdd(pc = false)
             Page.ADD_RELAY -> renderAddRelay()
+            Page.EDIT_SHORTCUT -> renderEditShortcut()
         }
     }
 
@@ -125,31 +129,57 @@ class MainActivity : Activity() {
             c1.addView(text("아직 추가한 기기가 없어요. 아래에서 PC나 다른 폰을 추가하세요.", MUTED))
         }
         if (pcHost != null) {
-            c1.addView(deviceRow("🖥", "내 PC", pcHost,
+            val pcName = Prefs.pcName(this)
+            c1.addView(deviceRow("🖥", pcName, pcHost,
                 onOpen = { openRemote("http://$pcHost/#token=${Prefs.token(this)}") },
                 onDelete = {
                     confirm("PC 연결 정보를 지울까요?\n(PC 관리 페이지에서도 이 폰을 해제해주세요)") {
                         Prefs.clear(this); stopShareIfIdle(); render()
                     }
-                }))
+                },
+                onRename = { renameDialog(pcName) { Prefs.setPcName(this, it); render() } }))
         }
         for (t in targets) {
-            c1.addView(deviceRow("📱", t.name, t.host,
+            c1.addView(deviceRow(if (t.kind == "pc") "🖥" else "📱", t.name, t.host,
                 onOpen = { openRemote("http://${t.host}/#token=${t.token}") },
-                onDelete = { confirm("'${t.name}' 연결 정보를 지울까요?") { Targets.remove(this, t.id); render() } }))
+                onDelete = { confirm("'${t.name}' 연결 정보를 지울까요?") { Targets.remove(this, t.id); render() } },
+                onRename = { renameDialog(t.name) { Targets.rename(this, t.id, it); render() } }))
         }
+        if (pcHost != null || targets.isNotEmpty()) c1.addView(text("이름을 누르면 별명을 바꿀 수 있어요.", MUTED))
         val addRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = lp(14) }
         addRow.addView(button("+ 다른 폰 추가", ACCENT).apply {
             layoutParams = weightLp(); setOnClickListener { page = Page.ADD_PHONE; render() }
         })
-        if (pcHost == null) {
-            addRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-            addRow.addView(button("+ PC 추가", FIELD).apply {
-                layoutParams = weightLp(); setOnClickListener { page = Page.ADD_PC; render() }
-            })
-        }
+        addRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        addRow.addView(button("+ PC 추가", FIELD).apply {
+            layoutParams = weightLp(); setOnClickListener { page = Page.ADD_PC; render() }
+        })
         c1.addView(addRow)
         root.addView(c1)
+
+        // ---- 1-1. 바로가기 (Home Assistant 등)
+        val cs = card()
+        cs.addView(heading("바로가기"))
+        val shortcuts = Shortcuts.list(this)
+        if (shortcuts.isEmpty()) {
+            cs.addView(text("Home Assistant 처럼 집 안 웹 화면을 버튼 하나로 열 수 있어요.", MUTED))
+        }
+        for (sc in shortcuts) {
+            val sub = buildString {
+                append(sc.homeUrl.removePrefix("http://").removePrefix("https://"))
+                if (sc.awayUrl.isNotBlank()) append("  ·  밖: ").append(sc.awayUrl.removePrefix("http://").removePrefix("https://"))
+            }
+            cs.addView(deviceRow(if (sc.pkg == Shortcuts.HA_PACKAGE) "🏠" else "🔗", sc.name, sub,
+                onOpen = { openShortcut(sc) },
+                onDelete = { confirm("'${sc.name}' 바로가기를 지울까요?") { Shortcuts.remove(this, sc.id); render() } },
+                onRename = { editingShortcut = sc.id; page = Page.EDIT_SHORTCUT; render() },
+                openColor = GREEN))
+        }
+        if (shortcuts.isNotEmpty()) cs.addView(text("이름을 누르면 이름·주소를 바꿀 수 있어요.", MUTED))
+        cs.addView(button("+ 바로가기 추가", FIELD).apply {
+            setOnClickListener { editingShortcut = null; page = Page.EDIT_SHORTCUT; render() }
+        })
+        root.addView(cs)
 
         // ---- 1-2. 집 밖에서 연결 (중계 서버 경유)
         val relayCfg = RelayPrefs.config(this)
@@ -465,8 +495,11 @@ class MainActivity : Activity() {
             Net.pair(norm, code, n) { token, peer, error ->
                 runOnUiThread {
                     if (token != null) {
-                        if (pc) Prefs.save(this, norm, token)
-                        else Targets.add(this, peer ?: norm.substringBefore(':'), norm, token)
+                        when {
+                            pc && !Prefs.isPaired(this) -> Prefs.save(this, norm, token)
+                            pc -> Targets.add(this, peer ?: "PC (${norm.substringBefore(':')})", norm, token, kind = "pc")
+                            else -> Targets.add(this, peer ?: norm.substringBefore(':'), norm, token)
+                        }
                         page = Page.HOME
                         render()
                     } else {
@@ -479,6 +512,101 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------ 동작
+
+    private fun renameDialog(current: String, onSave: (String) -> Unit) {
+        val input = EditText(this).apply {
+            setText(current); setSelection(current.length); setSingleLine()
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+        }
+        AlertDialog.Builder(this).setTitle("별명 바꾸기").setView(input)
+            .setPositiveButton("저장") { _, _ -> input.text.toString().trim().take(40).takeIf { it.isNotEmpty() }?.let(onSave) }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------ 바로가기
+
+    private fun renderEditShortcut() {
+        val cur = Shortcuts.get(this, editingShortcut)
+        root.addView(button("← 뒤로", BG).apply {
+            setTextColor(MUTED); gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setOnClickListener { page = Page.HOME; render() }
+        })
+        root.addView(title(if (cur == null) "바로가기 추가" else "바로가기 수정"))
+        root.addView(text("집 와이파이에서는 집 주소, 밖에서는 밖 주소(Tailscale 등)로 자동으로 열어요. " +
+            "비밀번호는 저장하지 않아요 — 로그인은 열린 화면에서 직접 하세요.", MUTED))
+        val card = card()
+        val nameIn = input("버튼 이름", InputType.TYPE_CLASS_TEXT).apply { setText(cur?.name ?: "HA 열기") }
+        val homeIn = input("집 주소 (예: http://192.168.50.243)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+            .apply { setText(cur?.homeUrl ?: "http://192.168.50.243") }
+        val awayIn = input("밖 주소 (선택, 예: http://100.x.x.x)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+            .apply { setText(cur?.awayUrl ?: "") }
+        val pkgIn = input("먼저 열 앱 패키지 (선택)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+            .apply { setText(cur?.pkg ?: if (cur == null) Shortcuts.HA_PACKAGE else "") }
+        val err = text("", DANGER)
+        card.addView(label("이름")); card.addView(nameIn)
+        card.addView(label("집 주소")); card.addView(homeIn)
+        card.addView(label("밖 주소 (비워둬도 돼요)")); card.addView(awayIn)
+        card.addView(label("이 앱이 폰에 있으면 그 앱으로 열기 (비우면 항상 앱 안 화면으로)")); card.addView(pkgIn)
+        val presets = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = lp(4) }
+        presets.addView(button("Home Assistant 앱", FIELD).apply {
+            layoutParams = weightLp(); textSize = 14f; setOnClickListener { pkgIn.setText(Shortcuts.HA_PACKAGE) }
+        })
+        presets.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        presets.addView(button("앱 안 쓰기", FIELD).apply {
+            layoutParams = weightLp(); textSize = 14f; setOnClickListener { pkgIn.setText("") }
+        })
+        card.addView(presets)
+        card.addView(button("저장", ACCENT).apply {
+            setOnClickListener {
+                val name = nameIn.text.toString().trim().take(40)
+                val home = Shortcuts.normalizeUrl(homeIn.text.toString())
+                val away = Shortcuts.normalizeUrl(awayIn.text.toString())
+                if (name.isEmpty() || (home.isEmpty() && away.isEmpty())) {
+                    err.text = "이름과 주소(집 또는 밖)를 입력하세요."; err.visibility = View.VISIBLE; return@setOnClickListener
+                }
+                Shortcuts.save(this@MainActivity, Shortcut(cur?.id ?: Shortcuts.newId(), name, home, away, pkgIn.text.toString().trim()))
+                page = Page.HOME; render()
+            }
+        })
+        card.addView(err)
+        root.addView(card)
+    }
+
+    private fun openShortcut(sc: Shortcut) {
+        // 1) 지정한 앱이 설치되어 있으면 그 앱
+        if (sc.pkg.isNotBlank()) {
+            packageManager.getLaunchIntentForPackage(sc.pkg)?.let {
+                startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return
+            }
+        }
+        // 2) 집 주소에 먼저 접속해 보고, 안 되면 밖 주소
+        val candidates = listOf(sc.homeUrl, sc.awayUrl).filter { it.isNotBlank() }
+        if (candidates.isEmpty()) return
+        if (candidates.size == 1) { openWeb(candidates[0]); return }
+        val wait = AlertDialog.Builder(this).setMessage("'${sc.name}' 연결 확인 중…").setCancelable(true).show()
+        Thread {
+            val url = candidates.firstOrNull { reachable(it) } ?: candidates.last()
+            runOnUiThread {
+                if (wait.isShowing) { wait.dismiss(); openWeb(url) }
+            }
+        }.start()
+    }
+
+    private fun reachable(url: String): Boolean = runCatching {
+        val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 1500
+        c.readTimeout = 1500
+        c.instanceFollowRedirects = false
+        try { c.responseCode; true } finally { c.disconnect() }
+    }.getOrDefault(false)
+
+    private fun openWeb(url: String) {
+        startActivity(Intent(this, ControlActivity::class.java)
+            .putExtra(ControlActivity.EXTRA_URL, url)
+            .putExtra(ControlActivity.EXTRA_FULLSCREEN, false))
+    }
 
     private fun openRemote(url: String) {
         startActivity(Intent(this, ControlActivity::class.java).putExtra(ControlActivity.EXTRA_URL, url))
@@ -605,7 +733,10 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun deviceRow(icon: String, name: String, sub: String?, onOpen: (() -> Unit)?, onDelete: (() -> Unit)?) =
+    private fun deviceRow(
+        icon: String, name: String, sub: String?, onOpen: (() -> Unit)?, onDelete: (() -> Unit)?,
+        onRename: (() -> Unit)? = null, openColor: Int = ACCENT,
+    ) =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -616,13 +747,20 @@ class MainActivity : Activity() {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = weightLp()
-                addView(TextView(this@MainActivity).apply { text = name; setTextColor(FG); textSize = 16f; typeface = Typeface.DEFAULT_BOLD })
+                if (onRename != null) {
+                    isClickable = true
+                    setOnClickListener { onRename() }
+                }
+                addView(TextView(this@MainActivity).apply {
+                    text = if (onRename != null) "$name  ✎" else name
+                    setTextColor(FG); textSize = 16f; typeface = Typeface.DEFAULT_BOLD
+                })
                 if (sub != null) addView(TextView(this@MainActivity).apply { text = sub; setTextColor(MUTED); textSize = 13f })
             })
             if (onOpen != null) {
                 addView(Button(this@MainActivity).apply {
                     text = "열기"; isAllCaps = false; setTextColor(Color.WHITE); textSize = 15f
-                    background = rounded(ACCENT, 10); minHeight = dp(40); minWidth = dp(64)
+                    background = rounded(openColor, 10); minHeight = dp(40); minWidth = dp(64)
                     setOnClickListener { onOpen() }
                 })
             }

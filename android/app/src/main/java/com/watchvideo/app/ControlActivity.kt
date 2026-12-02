@@ -12,14 +12,23 @@ import android.webkit.WebViewClient
 class ControlActivity : Activity() {
     companion object {
         const val EXTRA_URL = "url"
+        /** false: 바로가기(HA 등) — 상태 표시줄 보이고 화면 자동 꺼짐 허용 */
+        const val EXTRA_FULLSCREEN = "fullscreen"
     }
 
     private lateinit var web: WebView
+    private var fullscreen = true
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        fullscreen = intent.getBooleanExtra(EXTRA_FULLSCREEN, true)
+        if (fullscreen) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            window.statusBarColor = 0xFF0F1216.toInt()
+        }
         val url = intent.getStringExtra(EXTRA_URL)
         if (url == null) { finish(); return }
 
@@ -27,6 +36,7 @@ class ControlActivity : Activity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             webViewClient = WebViewClient()
+            webChromeClient = android.webkit.WebChromeClient()
             setBackgroundColor(0xFF0F1216.toInt())
         }
         setContentView(web)
@@ -35,7 +45,7 @@ class ControlActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
+        if (hasFocus && fullscreen) {
             @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                 or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_FULLSCREEN

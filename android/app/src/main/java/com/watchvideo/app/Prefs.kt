@@ -32,8 +32,12 @@ object Prefs {
     }
 
     fun clear(c: Context) {
-        sp(c).edit().remove("host").remove("token").apply()
+        sp(c).edit().remove("host").remove("token").remove("pc_name").apply()
     }
+
+    /** 목록에 보이는 PC 별명 */
+    fun pcName(c: Context): String = sp(c).getString("pc_name", null) ?: "내 PC"
+    fun setPcName(c: Context, name: String) = sp(c).edit().putString("pc_name", name).apply()
 
     /** "192.168.0.10" / "http://192.168.0.10:8765/" → "192.168.0.10:8765" */
     fun normalizeHost(input: String): String {
@@ -45,7 +49,8 @@ object Prefs {
 }
 
 /** 내가 연결할 수 있는 다른 폰 목록 (이 폰 → 다른 폰 조작) */
-data class Target(val id: String, val name: String, val host: String, val token: String)
+/** kind: "phone" 또는 "pc" (목록 아이콘용) */
+data class Target(val id: String, val name: String, val host: String, val token: String, val kind: String = "phone")
 
 object Targets {
     private fun sp(c: Context) = c.getSharedPreferences("watchvideo", Context.MODE_PRIVATE)
@@ -54,23 +59,28 @@ object Targets {
         val arr = runCatching { JSONArray(sp(c).getString("targets", "[]")) }.getOrElse { JSONArray() }
         return (0 until arr.length()).map {
             val o = arr.getJSONObject(it)
-            Target(o.getString("id"), o.getString("name"), o.getString("host"), o.getString("token"))
+            Target(o.getString("id"), o.getString("name"), o.getString("host"), o.getString("token"),
+                o.optString("kind", "phone"))
         }
     }
 
     private fun write(c: Context, list: List<Target>) {
         val arr = JSONArray()
         list.forEach {
-            arr.put(JSONObject().put("id", it.id).put("name", it.name).put("host", it.host).put("token", it.token))
+            arr.put(JSONObject().put("id", it.id).put("name", it.name).put("host", it.host).put("token", it.token)
+                .put("kind", it.kind))
         }
         sp(c).edit().putString("targets", arr.toString()).apply()
     }
 
-    fun add(c: Context, name: String, host: String, token: String) {
+    fun add(c: Context, name: String, host: String, token: String, kind: String = "phone") {
         // 같은 주소면 교체
         val rest = list(c).filter { it.host != host }
-        write(c, rest + Target(UUID.randomUUID().toString().take(12), name, host, token))
+        write(c, rest + Target(UUID.randomUUID().toString().take(12), name, host, token, kind))
     }
+
+    fun rename(c: Context, id: String, name: String) =
+        write(c, list(c).map { if (it.id == id) it.copy(name = name) else it })
 
     fun remove(c: Context, id: String) = write(c, list(c).filter { it.id != id })
 }
@@ -294,5 +304,60 @@ class AndroidRelayStore(private val c: Context) : com.watchvideo.app.relay.Relay
         val out = JSONArray()
         for (i in 0 until a.length()) if (a.getJSONObject(i).getString("id") != id) out.put(a.getJSONObject(i))
         sp().edit().putString("devices", out.toString()).apply()
+    }
+}
+
+
+/**
+ * 바로가기 (Home Assistant 같은 집 안 웹 화면).
+ * 비밀번호/토큰은 저장하지 않음 — 로그인은 그 화면에서 직접.
+ */
+data class Shortcut(
+    val id: String,
+    val name: String,
+    val homeUrl: String,
+    val awayUrl: String = "",
+    /** 설치되어 있으면 먼저 실행할 앱 (예: Home Assistant 공식 앱) */
+    val pkg: String = "",
+)
+
+object Shortcuts {
+    const val HA_PACKAGE = "io.homeassistant.companion.android"
+    private fun sp(c: Context) = c.getSharedPreferences("watchvideo", Context.MODE_PRIVATE)
+
+    fun list(c: Context): List<Shortcut> {
+        val arr = runCatching { JSONArray(sp(c).getString("shortcuts", "[]")) }.getOrElse { JSONArray() }
+        return (0 until arr.length()).map {
+            val o = arr.getJSONObject(it)
+            Shortcut(o.getString("id"), o.getString("name"), o.optString("home"), o.optString("away"), o.optString("pkg"))
+        }
+    }
+
+    private fun write(c: Context, list: List<Shortcut>) {
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(JSONObject().put("id", it.id).put("name", it.name).put("home", it.homeUrl)
+                .put("away", it.awayUrl).put("pkg", it.pkg))
+        }
+        sp(c).edit().putString("shortcuts", arr.toString()).apply()
+    }
+
+    fun get(c: Context, id: String?) = list(c).firstOrNull { it.id == id }
+
+    /** id 가 없거나 처음 보는 id 면 추가, 있으면 수정 */
+    fun save(c: Context, s: Shortcut) {
+        val cur = list(c)
+        write(c, if (cur.any { it.id == s.id }) cur.map { if (it.id == s.id) s else it } else cur + s)
+    }
+
+    fun remove(c: Context, id: String) = write(c, list(c).filter { it.id != id })
+
+    fun newId() = UUID.randomUUID().toString().take(12)
+
+    /** "192.168.50.243" → "http://192.168.50.243" */
+    fun normalizeUrl(u: String): String {
+        val t = u.trim()
+        if (t.isEmpty()) return t
+        return if (t.contains("://")) t else "http://$t"
     }
 }
