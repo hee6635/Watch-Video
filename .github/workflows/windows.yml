@@ -47,6 +47,10 @@ jobs:
             sleep 1
           done
           curl -sf -o /dev/null http://127.0.0.1:8765/static/app.js || ok=0
+          url=$(grep -o 'http://127.0.0.1:8765/admin?k=[^ ]*' "$WATCHVIDEO_CONFIG_DIR/host.log" | head -1 | tr -d '\r')
+          echo "admin url: $url"
+          curl -sv "$url" -o admin.html 2>&1 | grep -E '^[<>*] ' | head -30 || true
+          grep -q "Watch-Video" admin.html && echo "admin page OK" || { echo "admin page FAILED"; ok=0; }
           cat "$WATCHVIDEO_CONFIG_DIR/host.log" || true
           taskkill //F //IM WatchVideoHost.exe || true
           test "$ok" = 1
